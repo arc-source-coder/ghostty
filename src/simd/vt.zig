@@ -81,14 +81,31 @@ fn utf8DecodeSimd(
     input: []const u8,
     output: []u32,
 ) DecodeResult {
-    var decoded: usize = 0;
-    const consumed = ghostty_simd_decode_utf8(
-        input.ptr,
-        input.len,
-        output.ptr,
-        &decoded,
-    );
-    return .{ .consumed = consumed, .decoded = decoded };
+    var i: usize = 0;
+    var count: usize = 0;
+    while (true) {
+        var decoded: usize = 0;
+        i += ghostty_simd_decode_utf8(
+            input[i..].ptr,
+            input.len - i,
+            output[count..].ptr,
+            &decoded,
+        );
+        count += decoded;
+        if (i == input.len) break;
+
+        // simdutf stopped at an ill-formed sequence, or one cut off by the
+        // end of the input. Input with one ill-formed sequence usually has
+        // more close by, so decode a little past it with the scalar
+        // decoder before going back to simdutf.
+        const window = @min(input.len, i + 64);
+        const res = utf8DecodeScalar(input[i..window], output[count..]);
+        i += res.consumed;
+        count += res.decoded;
+        if (window == input.len) break;
+    }
+
+    return .{ .consumed = i, .decoded = count };
 }
 
 fn utf8DecodeScalar(
@@ -612,6 +629,18 @@ test "decode long run with a partial UTF-8 sequence" {
         .consumed = 300,
         .decoded = 150,
     }, utf8DecodeUntilControlSeq(input[0..301], &output));
+
+    // Cut off by the lead of a sequence that the end of the input cuts
+    // off in turn, the first lead and its continuation byte are one
+    // U+FFFD, and the second lead and its continuation byte are left for
+    // the next input to complete.
+    input[298..302].* = "\xE1\x80\xF0\x90".*;
+    try testing.expectEqual(DecodeResult{
+        .consumed = 300,
+        .decoded = 150,
+    }, utf8DecodeUntilControlSeq(&input, &output));
+    for (output[0..149]) |cp| try testing.expectEqual(@as(u32, 0xE9), cp);
+    try testing.expectEqual(@as(u32, 0xFFFD), output[149]);
 }
 
 test "decode invalid byte before escape" {
