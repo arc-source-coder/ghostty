@@ -317,6 +317,9 @@ fn findFreeChunks(bitmaps: []u64, n: usize) ?usize {
                 rem -= 64;
             }
 
+            // We ran out of bitmaps for the last few chunks.
+            if (i >= bitmaps.len) return null;
+
             // If the number of available chunks at the start of this bitmap
             // is less than the remaining required, we have to try again.
             if (@ctz(bitmaps[i]) < rem) continue;
@@ -472,6 +475,7 @@ test "findFreeChunks larger than 64 chunks exact" {
         0b00000000_00000000_00000000_00000000_00000000_00000000_00000000_00000000,
         0b00000000_00000000_00000000_00000000_00000000_00000000_00000000_00000000,
     };
+    try testing.expectEqual(null, findFreeChunks(&bitmaps, 129));
     const idx = findFreeChunks(&bitmaps, 128).?;
     try testing.expectEqual(
         0b11111111_11111111_11111111_11111111_11111111_11111111_11111111_11111111,
