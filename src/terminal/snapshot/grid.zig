@@ -354,7 +354,8 @@ pub const Cell = packed struct(u64) {
 };
 
 /// Whether the native cell's in-memory layout matches the wire cell layout
-/// bit for bit, with the wire hyperlink ID occupying the native padding.
+/// bit for bit, with the wire hyperlink ID occupying the native attachment
+/// ID.
 ///
 /// The wire format does not require this: it is an optimization. When it
 /// holds, whole rows encode and decode as bulk copies. If the native layout
@@ -385,7 +386,7 @@ const native_matches_wire = native: {
                 .style_id = 0xBEEF,
                 .wide = .spacer_tail,
                 .protected = true,
-                ._padding = 0x1D2C,
+                .attachment_id = 0x1D2C,
             },
             .wire = .{
                 .kind = 1,
@@ -393,7 +394,7 @@ const native_matches_wire = native: {
                 .style_id = 0xBEEF,
                 .width = 2,
                 .protected = true,
-                // The native padding position, canonical wire or not.
+                // The native attachment ID position, canonical wire or not.
                 .hyperlink_id = 0x1D2C,
             },
         },
@@ -500,8 +501,11 @@ pub fn encode(
             };
         }
 
-        // Canonical rows use the smallest admissible width.
-        const cell_width: Cell.EncodedWidth = .select(word_or);
+        // Canonical rows use the smallest admissible width. Native
+        // attachment IDs occupy the wire hyperlink ID, but they are not
+        // encoded, so they don't count.
+        const attachment_mask: u64 = comptime @bitCast(Cell{ .hyperlink_id = std.math.maxInt(u16) });
+        const cell_width: Cell.EncodedWidth = .select(word_or & ~attachment_mask);
 
         const row_header: Row = .{
             .wrap = row.wrap,
@@ -643,7 +647,7 @@ fn scanRow(cells: []const TerminalCell) struct { usize, u64 } {
 
 /// The word used to select a row's encoded cell width. This is the cell's
 /// wire word with the hyperlink flag reflecting the native cell, so linked
-/// cells and nonzero native padding disqualify every narrow width.
+/// cells disqualify every narrow width.
 inline fn classifyWord(cell: *const TerminalCell) u64 {
     if (comptime native_matches_wire) return @bitCast(cell.*);
 
@@ -756,11 +760,20 @@ fn encodeGraphemes(
     page: *const TerminalPage,
     writer: *std.Io.Writer,
 ) EncodeError!void {
-    // Every grapheme cell owns exactly one entry in the page's grapheme
-    // map, so the section header comes straight from the page without a
-    // counting pass over the grid. Rows without the native grapheme hint
-    // contain no grapheme cells in any intact page.
-    const entries = page.graphemeCount();
+    // Each grapheme cell has an entry, but cells with equal graphemes
+    // share their data in the page, so count the cells. Rows without the
+    // native grapheme hint contain no grapheme cells in any intact page.
+    const entries: usize = entries: {
+        var n: usize = 0;
+        for (0..page.size.rows) |y| {
+            const row = page.getRow(y);
+            if (!row.grapheme) continue;
+            for (page.getContentCells(row)) |*cell| {
+                if (cell.hasGrapheme()) n += 1;
+            }
+        }
+        break :entries n;
+    };
     try io.writeInt(writer, u32, @intCast(entries));
     if (entries == 0) return;
 
@@ -1369,57 +1382,38 @@ fn decodeGraphemes(
             continue;
         };
 
-        var accept = true;
+        // Collect the suffix and set it at once, so that a cluster that
+        // fits the page is never dropped for want of room for a partial
+        // copy. If native capacity is exhausted, the cell keeps no suffix
+        // rather than a truncated cluster.
+        var buf: [terminal_page.grapheme_max_len]u21 = undefined;
+        var suffix: std.ArrayList(u21) = .initBuffer(&buf);
         var index: usize = 0;
         while (index < cp_count) {
             const buffered = reader.buffered();
             if (buffered.len >= 4) {
                 const n = @min(cp_count - index, buffered.len / 4);
-                for (0..n) |i| applyGraphemeSuffix(
-                    page,
-                    resolved.row,
-                    resolved.cell,
-                    &accept,
+                for (0..n) |i| collectGraphemeSuffix(
+                    &suffix,
                     std.mem.readInt(u32, buffered[i * 4 ..][0..4], .little),
                 );
                 reader.toss(n * 4);
                 index += n;
             } else {
-                applyGraphemeSuffix(
-                    page,
-                    resolved.row,
-                    resolved.cell,
-                    &accept,
-                    try io.readInt(reader, u32),
-                );
+                collectGraphemeSuffix(&suffix, try io.readInt(reader, u32));
                 index += 1;
             }
         }
+        page.setGraphemes(resolved.row, resolved.cell, suffix.items) catch {};
     }
 }
 
-/// Attach one decoded suffix codepoint to its resolved target cell.
-///
-/// If native capacity is exhausted, any prefix already attached is removed
-/// so the cell never exposes a truncated cluster, and `accept` latches
-/// false so the entry's remaining codepoints are consumed but dropped.
-fn applyGraphemeSuffix(
-    page: *TerminalPage,
-    row: *TerminalRow,
-    cell: *TerminalCell,
-    accept: *bool,
-    cp: u32,
-) void {
-    if (!accept.*) return;
+/// Collect one decoded suffix codepoint. Like appendGrapheme, this keeps
+/// at most `grapheme_max_len` codepoints.
+fn collectGraphemeSuffix(suffix: *std.ArrayList(u21), cp: u32) void {
     if (cp == 0 or !validScalar(cp)) return;
-
-    page.appendGrapheme(row, cell, @intCast(cp)) catch {
-        if (cell.hasGrapheme()) {
-            page.clearGrapheme(cell);
-            page.updateRowGraphemeFlag(row);
-        }
-        accept.* = false;
-    };
+    if (suffix.unusedCapacitySlice().len == 0) return;
+    suffix.appendAssumeCapacity(@intCast(cp));
 }
 
 /// The encoded word for one native cell and its hyperlink ID.
@@ -2149,7 +2143,7 @@ test "grid drops undeliverable grapheme entries" {
 test "grid drops a complete grapheme when capacity fails mid-cluster" {
     const testing = std.testing;
     var page = try TerminalPage.init(.{
-        .cols = 4,
+        .cols = 5,
         .rows = 1,
         .grapheme_bytes = 512,
     });
@@ -2159,29 +2153,29 @@ test "grid drops a complete grapheme when capacity fails mid-cluster" {
     var hyperlink_remap = try HyperlinkRemap.init(testing.allocator);
     defer hyperlink_remap.deinit(testing.allocator);
 
-    var payload: [1024]u8 = undefined;
+    var payload: [2048]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&payload);
     try writer.writeByte(@bitCast(Row{ .cell_width = .eight }));
-    try io.writeInt(&writer, u16, 4);
-    for (0..4) |i| try io.writeInt(
+    try io.writeInt(&writer, u16, 5);
+    for (0..5) |i| try io.writeInt(
         &writer,
         u64,
         @bitCast(Cell{ .kind = 1, .content = @intCast('x' + i) }),
     );
 
     // BitmapAllocator rounds this capacity to 64 four-codepoint chunks. The
-    // first three cells consume 34 chunks. On the fourth cell, appending the
-    // 61st suffix needs 16 new chunks while the old 15-chunk slice is still
-    // live, exceeding capacity and forcing the complete suffix to be dropped.
-    try io.writeInt(&writer, u32, 4);
-    for ([_]u16{ 64, 64, 8, 61 }, 0..) |count, x| {
+    // first four cells consume all of them, so the fifth cell's suffix
+    // doesn't fit and is dropped whole.
+    try io.writeInt(&writer, u32, 5);
+    for ([_]u16{ 64, 64, 64, 64, 8 }, 0..) |count, x| {
         try io.writeInt(&writer, u16, 0);
         try io.writeInt(&writer, u16, @intCast(x));
         try io.writeInt(&writer, u16, count);
+        // Equal graphemes share their data, so make each unique.
         for (0..count) |i| try io.writeInt(
             &writer,
             u32,
-            @intCast(0x0300 + i),
+            @intCast(0x0300 + x + i),
         );
     }
 
@@ -2189,11 +2183,11 @@ test "grid drops a complete grapheme when capacity fails mid-cluster" {
     try decode(&page, &reader, &style_remap, &hyperlink_remap);
     try page.verifyIntegrity(testing.allocator);
 
-    const cell = page.getRowAndCell(3, 0);
-    try testing.expectEqual(@as(u21, @intCast('x' + 3)), cell.cell.codepoint());
+    const cell = page.getRowAndCell(4, 0);
+    try testing.expectEqual(@as(u21, @intCast('x' + 4)), cell.cell.codepoint());
     try testing.expect(!cell.cell.hasGrapheme());
     try testing.expect(cell.row.grapheme);
-    try testing.expectEqual(@as(usize, 3), page.graphemeCount());
+    try testing.expectEqual(@as(usize, 4), page.graphemeCount());
 }
 
 test "grid encodes rows at their narrowest width" {

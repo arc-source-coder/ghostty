@@ -528,6 +528,21 @@ pub fn RefCountedSet(
             }
         }
 
+        /// Like `releaseMultiple`, but an item whose count reaches zero is
+        /// deleted right away, which runs the context's `deleted` callback,
+        /// instead of when the set needs its ID or slot. Use this for items
+        /// that hold scarce memory elsewhere, which a dead item would keep.
+        pub fn releaseMultipleNow(
+            self: *Self,
+            base: anytype,
+            id: Id,
+            n: Id,
+            ctx: Context,
+        ) void {
+            self.releaseMultiple(base, id, n);
+            if (self.items.ptr(base)[id].meta.ref == 0) self.deleteItem(base, id, ctx);
+        }
+
         /// Get the ref count for an item by its ID.
         pub fn refCount(self: *const Self, base: anytype, id: Id) RefCountInt {
             assert(id > 0);

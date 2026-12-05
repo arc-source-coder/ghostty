@@ -2686,8 +2686,9 @@ pub fn setGraphemes(
         cell,
         cps,
     ) catch |err| switch (err) {
-        error.GraphemeMapOutOfMemory,
         error.GraphemeAllocOutOfMemory,
+        error.AttachmentSetOutOfMemory,
+        error.AttachmentSetNeedsRehash,
         => {
             // See appendGrapheme for the capacity increase and cell reload.
             const cell_idx: usize = cell_idx: {

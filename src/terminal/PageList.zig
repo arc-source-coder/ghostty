@@ -1690,6 +1690,9 @@ const ReflowCursor = struct {
     /// page change goes through init() which resets this.
     style_cache: StyleCache,
 
+    /// Like `style_cache`, for attachments.
+    attachment_cache: AttachmentCache,
+
     /// Memoizes the capacity adjustment for new destination pages
     /// (see reflowRow). It only depends on the source page so this is
     /// keyed by the source page pointer, which reflow visits
@@ -1711,6 +1714,18 @@ const ReflowCursor = struct {
         };
     };
 
+    const AttachmentCache = struct {
+        src_page: ?*const Page,
+        src_id: pagepkg.AttachmentId,
+        dst_id: pagepkg.AttachmentId,
+
+        const invalid: AttachmentCache = .{
+            .src_page = null,
+            .src_id = 0,
+            .dst_id = 0,
+        };
+    };
+
     fn init(node: *List.Node) ReflowCursor {
         const page = node.page();
         const rows = page.rows.ptr(page.memory);
@@ -1728,6 +1743,7 @@ const ReflowCursor = struct {
             .total_rows = node.rows(),
 
             .style_cache = .invalid,
+            .attachment_cache = .invalid,
             .cap_memo = null,
         };
     }
@@ -1952,6 +1968,12 @@ const ReflowCursor = struct {
                     x += 1;
                     self.cursorForward();
                 } else {
+                    // Clear what we wrote of this cell, since we write it
+                    // again on the new page. The new row would otherwise
+                    // hold references to its managed memory that the
+                    // write overwrites.
+                    self.page.clearCells(self.page_row, self.x, self.x + 1, .{});
+
                     // Move our last row to a new page.
                     try self.moveLastRowToNewPage(list, cap);
 
@@ -2407,6 +2429,7 @@ const ReflowCursor = struct {
             self.page_cell.content_tag = .codepoint;
             self.page_cell.hyperlink = false;
             self.page_cell.style_id = stylepkg.default_id;
+            self.page_cell.attachment_id = 0;
 
             if (comptime build_options.kitty_graphics) {
                 // Copy Kitty virtual placeholder status
@@ -2433,59 +2456,49 @@ const ReflowCursor = struct {
         // into some functional but not strictly correct cell.
 
         // Copy grapheme data.
-        if (cell.content_tag == .codepoint_grapheme) {
-            // Copy the graphemes
-            const cps = src_page.lookupGrapheme(cell).?;
+        if (cell.attachment_id != 0) attachment: {
+            if (self.attachment_cache.src_page == src_page and
+                self.attachment_cache.src_id == cell.attachment_id)
+            {
+                // The destination ID is alive because a previously
+                // written cell in this page holds a reference.
+                self.page.attachments.use(self.page.memory, self.attachment_cache.dst_id);
+            } else {
+                // Grow the page for what doesn't fit until it does. A
+                // few tries is plenty: one adjustment covers each kind
+                // of memory an attachment needs.
+                var tries: usize = 0;
+                const id = while (true) : (tries += 1) {
+                    break self.page.cloneAttachment(
+                        src_page,
+                        cell.attachment_id,
+                    ) catch |err| {
+                        if (tries < 8) {
+                            try self.increaseCapacity(list, IncreaseCapacity.forCloneError(err));
+                            continue;
+                        }
 
-            // If our page can't support an additional cell
-            // with graphemes then we increase capacity.
-            if (self.page.graphemeCount() >= self.page.graphemeCapacity()) {
-                try self.increaseCapacity(
-                    list,
-                    .grapheme_bytes,
-                );
+                        // There is no reasonable behavior we can take
+                        // here so we have an error level log. We recover
+                        // by dropping the grapheme.
+                        log.err("cloneAttachment failed after capacity increase err={}", .{err});
+                        if (comptime std.debug.runtime_safety) {
+                            // Force a crash with safe builds.
+                            unreachable;
+                        }
+                        break :attachment;
+                    };
+                };
+                self.attachment_cache = .{
+                    .src_page = src_page,
+                    .src_id = cell.attachment_id,
+                    .dst_id = id,
+                };
             }
 
-            // Attempt to allocate the space that would be required
-            // for these graphemes, and if it's not available, then
-            // increase capacity. Keep trying until we succeed.
-            while (true) {
-                if (self.page.grapheme_alloc.alloc(
-                    u21,
-                    self.page.memory,
-                    cps.len,
-                )) |slice| {
-                    self.page.grapheme_alloc.free(
-                        self.page.memory,
-                        slice,
-                    );
-                    break;
-                } else |_| {
-                    // Grow our capacity until we can fit the extra bytes.
-                    try self.increaseCapacity(list, .grapheme_bytes);
-                }
-            }
-
-            self.page.setGraphemes(
-                self.page_row,
-                self.page_cell,
-                cps,
-            ) catch |err| {
-                // This shouldn't fail since we made sure we have space
-                // above. There is no reasonable behavior we can take here
-                // so we have a warn level log. This is ALMOST non-recoverable,
-                // though we choose to recover by corrupting the cell
-                // to a non-grapheme codepoint.
-                log.err("setGraphemes failed after capacity increase err={}", .{err});
-                if (comptime std.debug.runtime_safety) {
-                    // Force a crash with safe builds.
-                    unreachable;
-                }
-
-                // Unsafe builds we throw away grapheme data!
-                self.page_cell.content_tag = .codepoint;
-                self.page_cell.content = .{ .codepoint = .{ .data = 0xFFFD } };
-            };
+            self.page_cell.attachment_id = self.attachment_cache.dst_id;
+            self.page_cell.content_tag = .codepoint_grapheme;
+            self.page_row.grapheme = true;
         }
 
         // Copy hyperlink data.
@@ -4832,6 +4845,7 @@ pub const IncreaseCapacity = enum {
             // Rehash the sets
             error.StyleSetNeedsRehash,
             error.HyperlinkSetNeedsRehash,
+            error.AttachmentSetNeedsRehash,
             => null,
 
             // Increase style memory
@@ -4850,9 +4864,10 @@ pub const IncreaseCapacity = enum {
             error.HyperlinkMapOutOfMemory,
             => .hyperlink_cells,
 
-            // Increase grapheme memory
-            error.GraphemeMapOutOfMemory,
+            // Increase grapheme memory, which also grows the
+            // attachment set
             error.GraphemeAllocOutOfMemory,
+            error.AttachmentSetOutOfMemory,
             => .grapheme_bytes,
         };
     }
@@ -4898,6 +4913,12 @@ pub fn increaseCapacity(
             const field_name = @tagName(tag);
             const Int = @FieldType(Capacity, field_name);
             const old = @field(cap, field_name);
+
+            // A page's grapheme memory has a limit below the field's.
+            // Past it, more doesn't help, but splitting the page does.
+            if (tag == .grapheme_bytes and old >= pagepkg.grapheme_bytes_max) {
+                return error.OutOfSpace;
+            }
 
             const new: Int = new: {
                 // A dimension can be zero for pages with exact
@@ -8021,7 +8042,7 @@ pub const Pin = struct {
 
     /// Returns the grapheme codepoints for the given cell. These are only
     /// the EXTRA codepoints and not the first codepoint.
-    pub inline fn grapheme(self: Pin, cell: *const pagepkg.Cell) ?[]u21 {
+    pub inline fn grapheme(self: Pin, cell: *const pagepkg.Cell) ?[]const u21 {
         return self.node.page().lookupGrapheme(cell);
     }
 
@@ -13045,8 +13066,9 @@ test "PageList increaseCapacity graphemes projects capacity from page density" {
                     .content = .{ .codepoint = .{ .data = @intCast(x + 1) } },
                 };
                 rac.row.markWritten(x + 1);
+                // Equal graphemes share their data, so make each unique.
                 try page.appendGrapheme(rac.row, rac.cell, 0x0301);
-                try page.appendGrapheme(rac.row, rac.cell, 0x0302);
+                try page.appendGrapheme(rac.row, rac.cell, @intCast(0x10000 + y * s.cols + x));
             }
         }
     }
@@ -13080,7 +13102,7 @@ test "PageList increaseCapacity graphemes projects capacity from page density" {
                 const cps = page.lookupGrapheme(rac.cell).?;
                 try testing.expectEqual(@as(usize, 2), cps.len);
                 try testing.expectEqual(@as(u21, 0x0301), cps[0]);
-                try testing.expectEqual(@as(u21, 0x0302), cps[1]);
+                try testing.expectEqual(@as(u21, @intCast(0x10000 + y * s.cols + x)), cps[1]);
             }
         }
     }
@@ -18421,7 +18443,9 @@ test "PageList resize reflow exceeds grapheme memory forcing capacity increase" 
     //  |XXXX| <- four more capped graphemes continue the logical line.
     //  +----+
 
-    const suffixes: [pagepkg.grapheme_max_len]u21 = @splat('a');
+    // Equal graphemes share their data, so each cell gets its own last
+    // codepoint.
+    var suffixes: [pagepkg.grapheme_max_len]u21 = @splat('a');
 
     // Fill the final row of the first page and mark it as wrapped.
     {
@@ -18434,6 +18458,7 @@ test "PageList resize reflow exceeds grapheme memory forcing capacity increase" 
             const rac = page.getRowAndCell(x, y);
             rac.cell.* = .init('X');
             rac.row.markWritten(x + 1);
+            suffixes[suffixes.len - 1] = @intCast('a' + x);
             try page.setGraphemes(rac.row, rac.cell, &suffixes);
         }
         try std.testing.expectEqual(
@@ -18460,6 +18485,7 @@ test "PageList resize reflow exceeds grapheme memory forcing capacity increase" 
             const rac = page.getRowAndCell(x, 0);
             rac.cell.* = .init('X');
             rac.row.markWritten(x + 1);
+            suffixes[suffixes.len - 1] = @intCast('A' + x);
             try page.setGraphemes(rac.row, rac.cell, &suffixes);
         }
         try std.testing.expectError(
@@ -20761,7 +20787,7 @@ test "PageList clears history" {
     }, s.getTopLeft(.active));
 }
 
-test "PageList resize reflow grapheme map capacity exceeded" {
+test "PageList resize reflow grapheme capacity exceeded" {
     // This test verifies that when reflowing content with many graphemes,
     // the grapheme map capacity is correctly increased when needed.
     const testing = std.testing;
@@ -20816,7 +20842,9 @@ test "PageList resize reflow grapheme map capacity exceeded" {
                 .content = .{ .codepoint = .{ .data = 'A' } },
             };
             rac.row.markWritten(1);
+            // Equal graphemes share their data, so make each unique.
             try page.appendGrapheme(rac.row, rac.cell, @as(u21, @intCast(0x0301)));
+            try page.appendGrapheme(rac.row, rac.cell, @as(u21, @intCast(0x10000 + i)));
         }
     }
 
@@ -20832,6 +20860,7 @@ test "PageList resize reflow grapheme map capacity exceeded" {
             };
             rac.row.markWritten(1);
             try page.appendGrapheme(rac.row, rac.cell, @as(u21, @intCast(0x0302)));
+            try page.appendGrapheme(rac.row, rac.cell, @as(u21, @intCast(0x10000 + y)));
         }
     }
 
@@ -20839,7 +20868,7 @@ test "PageList resize reflow grapheme map capacity exceeded" {
     // The graphemes from both pages will be copied to destination pages.
     // They will all end up in a contiguous region of the destination.
     // If the bug exists (hyperlink_bytes increased instead of grapheme_bytes),
-    // this will fail with GraphemeMapOutOfMemory when we exceed capacity.
+    // this will fail with GraphemeAllocOutOfMemory when we exceed capacity.
     try s.resize(.{ .cols = 2, .reflow = true });
 
     // Verify the resize succeeded
@@ -21534,7 +21563,7 @@ test "PageList resize (no reflow) more cols remaps viewport pin when backfill st
     // Give the second page more grapheme capacity than the backfill
     // target has and fill its row 1 past the target's capacity. Row 0
     // is plain, so the backfill copies it and then stops at row 1.
-    const cps: [64]u21 = @splat(0x0301);
+    var cps: [64]u21 = @splat(0x0301);
     const second = second: {
         var node = s.pages.first.?.next.?;
         for (0..3) |_| node = try s.increaseCapacity(node, .grapheme_bytes);
@@ -21556,6 +21585,8 @@ test "PageList resize (no reflow) more cols remaps viewport pin when backfill st
                 .content = .{ .codepoint = .{ .data = 'G' } },
             };
             g.row.markWritten(x + 1);
+            // Equal graphemes share their data, so make each unique.
+            cps[cps.len - 1] = @intCast(0x0300 + x);
             try page.setGraphemes(g.row, g.cell, &cps);
         }
     }

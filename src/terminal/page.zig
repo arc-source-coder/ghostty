@@ -21,8 +21,7 @@ const getOffset = size.getOffset;
 const Offset = size.Offset;
 const OffsetBuf = size.OffsetBuf;
 const BitmapAllocator = @import("bitmap_allocator.zig").BitmapAllocator;
-const hash_map = @import("hash_map.zig");
-const AutoOffsetHashMap = hash_map.AutoOffsetHashMap;
+const RefCountedSet = @import("ref_counted_set.zig").RefCountedSet;
 const alignForward = std.mem.alignForward;
 
 const log = std.log.scoped(.page);
@@ -93,11 +92,82 @@ pub const grapheme_max_len = 64;
 const GraphemeAlloc = BitmapAllocator(grapheme_chunk);
 const grapheme_count_default = GraphemeAlloc.bitmap_bit_size;
 pub const grapheme_bytes_default = grapheme_count_default * grapheme_chunk;
-const GraphemeMap = AutoOffsetHashMap(
-    Offset(Cell),
-    Offset(u21).Slice,
-    hash_map.default_max_load_percentage,
+/// The ID of a cell's attachment. Zero means the cell has none.
+pub const AttachmentId = size.CellCountInt;
+
+/// Data that few cells have, stored outside the cell: the codepoints of a
+/// grapheme cluster after the first. A cell refers to it by
+/// `Cell.attachment_id`. Cells with equal attachments share one entry,
+/// which is reference counted like a style.
+///
+/// An attachment is immutable once added. To change a cell's attachment,
+/// add the new value and release the old one.
+pub const Attachment = struct {
+    /// The codepoints after the first, which is in the cell itself. They
+    /// are in `Page.grapheme_alloc`, which the attachment owns.
+    grapheme_cps: Offset(u21) = .{},
+    grapheme_len: u8 = 0,
+
+    comptime {
+        assert(grapheme_max_len <= std.math.maxInt(u8));
+    }
+
+    pub inline fn grapheme(self: Attachment, base: anytype) []const u21 {
+        return self.grapheme_cps.ptr(base)[0..self.grapheme_len];
+    }
+
+    /// Free the memory the attachment owns.
+    fn free(self: Attachment, page: *Page) void {
+        if (self.grapheme_len > 0) page.grapheme_alloc.free(page.memory, self.grapheme(page.memory));
+    }
+};
+
+/// The attachments of a page. Releasing the last reference to one deletes
+/// it right away (`releaseMultipleNow`), so that its grapheme memory is
+/// free for the next cluster.
+const AttachmentSet = RefCountedSet(
+    Attachment,
+    AttachmentId,
+    size.CellCountInt,
+    struct {
+        /// The page whose memory holds the attachments' data. It is set
+        /// on every call, since the set lives inside the page.
+        page: ?*Page = null,
+
+        /// The memory that the codepoints of an attachment looked up with
+        /// `lookupContext` are relative to, if not the page's. This finds
+        /// an attachment by codepoints anywhere without copying them in.
+        src: ?[*]const u8 = null,
+
+        pub fn hash(self: *const @This(), a: Attachment) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(std.mem.sliceAsBytes(a.grapheme(self.src orelse self.page.?.memory.ptr)));
+            return hasher.final();
+        }
+
+        pub fn eql(self: *const @This(), a: Attachment, b: Attachment) bool {
+            const base = self.page.?.memory;
+            return std.mem.eql(u21, a.grapheme(self.src orelse base.ptr), b.grapheme(base));
+        }
+
+        pub fn deleted(self: *const @This(), a: Attachment) void {
+            a.free(self.page.?);
+        }
+    },
 );
+
+/// The most grapheme memory a page has, however much its capacity asks
+/// for. The attachment set has room for an attachment per grapheme chunk
+/// (see `MetaLayout.attachmentsLayout`), and its IDs limit its size, so
+/// more chunks could fill it before the grapheme memory runs out.
+pub const grapheme_bytes_max = max: {
+    // The most attachments the largest set holds, less the room that
+    // `attachmentsLayout` adds.
+    const set_max = AttachmentSet.Layout.init(std.math.maxInt(AttachmentId) + 1).cap - 1;
+    const n = (set_max - 2) * 9 / 10;
+    const chunks = n / GraphemeAlloc.bitmap_bit_size * GraphemeAlloc.bitmap_bit_size;
+    break :max chunks * grapheme_chunk;
+};
 
 /// The allocator used for shared utf8-encoded strings within a page.
 /// Note the chunk size below is the minimum size of a single allocation
@@ -205,12 +275,10 @@ pub const Page = struct {
     /// size and we force page realloc when it grows.
     grapheme_alloc: GraphemeAlloc,
 
-    /// The mapping of cell to grapheme data. The exact mapping is the
-    /// cell offset to the grapheme data offset. Therefore, whenever a
-    /// cell is moved (i.e. `erase`) then the grapheme data must be updated.
-    /// Grapheme data is relatively rare so this is considered a slow
-    /// path.
-    grapheme_map: GraphemeMap,
+    /// The attachments of the cells in this page (see `Attachment`). The
+    /// set has room for an attachment per grapheme chunk, the most that
+    /// `grapheme_alloc` can hold, so it never runs out before that does.
+    attachments: AttachmentSet,
 
     /// The available set of styles in use on this page.
     styles: StyleSet,
@@ -303,9 +371,10 @@ pub const Page = struct {
                 buf.add(l.grapheme_alloc_start),
                 l.grapheme_alloc_layout,
             ),
-            .grapheme_map = .initAssumeZeroed(
-                buf.add(l.grapheme_map_start),
-                l.grapheme_map_layout,
+            .attachments = .initAssumeZeroed(
+                buf.add(l.attachments_start),
+                l.attachments_layout,
+                .{},
             ),
             .hyperlink_map = .initAssumeZeroed(
                 buf.add(l.hyperlink_map_start),
@@ -374,8 +443,8 @@ pub const Page = struct {
         ZeroColCount,
         UnmarkedGraphemeRow,
         MissingGraphemeData,
-        InvalidGraphemeCount,
         UnmarkedGraphemeCell,
+        MismatchedAttachmentRef,
         MissingStyle,
         UnmarkedStyleRow,
         MismatchedStyleRef,
@@ -434,8 +503,8 @@ pub const Page = struct {
         //   trim rows without clearing data.
         // - We do not check that styles seen is exactly the same as the
         //   styles count in the page for the same reason as above.
-        // - We only check that we saw less graphemes than the total memory
-        //   used for the same reason as styles above.
+        // - We only check that attachment ref counts are at least what
+        //   we see, for the same reason as styles above.
         //
 
         // We don't run integrity checks on Valgrind because its soooooo slow,
@@ -461,12 +530,12 @@ pub const Page = struct {
         const alloc = arena.allocator();
 
         var graphemes_seen: usize = 0;
+        var attachments_seen = std.AutoHashMap(AttachmentId, usize).init(alloc);
+        defer attachments_seen.deinit();
         var styles_seen = std.AutoHashMap(StyleId, usize).init(alloc);
         defer styles_seen.deinit();
         var hyperlinks_seen = std.AutoHashMap(hyperlink.Id, usize).init(alloc);
         defer hyperlinks_seen.deinit();
-
-        const grapheme_count = self.graphemeCount();
 
         const rows = self.rows.ptr(self.memory)[0..self.size.rows];
         for (rows, 0..) |*row, y| {
@@ -501,28 +570,29 @@ pub const Page = struct {
 
             for (cells, 0..) |*cell, x| {
                 if (cell.hasGrapheme()) {
-                    // If a cell has grapheme data, it must be present in
-                    // the grapheme map.
-                    _ = self.lookupGrapheme(cell) orelse {
+                    // If a cell has grapheme data, it must have an
+                    // attachment. Accessing it with `get` asserts that
+                    // the attachment is live.
+                    if (cell.attachment_id == 0) {
                         log.warn(
                             "page integrity violation y={} x={} grapheme data missing",
                             .{ y, x },
                         );
                         return IntegrityError.MissingGraphemeData;
-                    };
+                    }
+                    _ = self.attachments.get(self.memory, cell.attachment_id);
 
                     graphemes_seen += 1;
-                } else if (grapheme_count > 0) {
+                    const gop = try attachments_seen.getOrPut(cell.attachment_id);
+                    if (!gop.found_existing) gop.value_ptr.* = 0;
+                    gop.value_ptr.* += 1;
+                } else if (cell.attachment_id != 0) {
                     // It should not have grapheme data if it isn't marked.
-                    // The grapheme_count check above is just an optimization
-                    // to speed up integrity checks.
-                    if (self.lookupGrapheme(cell) != null) {
-                        log.warn(
-                            "page integrity violation y={} x={} cell not marked as grapheme",
-                            .{ y, x },
-                        );
-                        return IntegrityError.UnmarkedGraphemeCell;
-                    }
+                    log.warn(
+                        "page integrity violation y={} x={} cell not marked as grapheme",
+                        .{ y, x },
+                    );
+                    return IntegrityError.UnmarkedGraphemeCell;
                 }
 
                 if (cell.style_id != stylepkg.default_id) {
@@ -643,13 +713,19 @@ pub const Page = struct {
             }
         }
 
-        // Our graphemes seen should exactly match the grapheme count
-        if (graphemes_seen > self.graphemeCount()) {
-            log.warn(
-                "page integrity violation grapheme count mismatch expected={} actual={}",
-                .{ graphemes_seen, self.graphemeCount() },
-            );
-            return IntegrityError.InvalidGraphemeCount;
+        // Verify all our attachments have the correct ref count.
+        {
+            var it = attachments_seen.iterator();
+            while (it.next()) |entry| {
+                const ref_count = self.attachments.refCount(self.memory, entry.key_ptr.*);
+                if (ref_count < entry.value_ptr.*) {
+                    log.warn(
+                        "page integrity violation attachment ref count mismatch id={} expected={} actual={}",
+                        .{ entry.key_ptr.*, entry.value_ptr.*, ref_count },
+                    );
+                    return IntegrityError.MismatchedAttachmentRef;
+                }
+            }
         }
 
         // Verify all our styles have the correct ref count.
@@ -758,9 +834,13 @@ pub const Page = struct {
         HyperlinkMapOutOfMemory,
     };
 
+    /// Errors from adding an attachment. The attachment set has room for
+    /// every attachment the page's graphemes can need, so its errors only
+    /// happen with crafted hash collisions.
     pub const GraphemeError = error{
-        GraphemeMapOutOfMemory,
         GraphemeAllocOutOfMemory,
+        AttachmentSetOutOfMemory,
+        AttachmentSetNeedsRehash,
     };
 
     pub const CloneFromError =
@@ -787,11 +867,12 @@ pub const Page = struct {
         assert(y_start < y_end);
         assert(y_end <= self.size.rows);
 
-        // Track unique IDs using a bitset. Both style IDs and hyperlink IDs
-        // are CellCountInt (u16), so we reuse this set for both to save
-        // stack memory (~8KB instead of ~16KB).
+        // Track unique IDs using a bitset. Style, attachment, and hyperlink
+        // IDs are all CellCountInt (u16), so we reuse this set for each to
+        // save stack memory (~8KB instead of ~24KB).
         const CellCountSet = std.bit_set.Static(std.math.maxInt(size.CellCountInt) + 1);
         comptime assert(size.StyleCountInt == size.CellCountInt);
+        comptime assert(AttachmentId == size.CellCountInt);
         comptime assert(size.HyperlinkCountInt == size.CellCountInt);
 
         // Accumulators
@@ -799,7 +880,7 @@ pub const Page = struct {
         var grapheme_bytes: usize = 0;
         var string_bytes: usize = 0;
 
-        // First pass: count styles and grapheme bytes
+        // First pass: count styles
         const rows = self.rows.ptr(self.memory)[y_start..y_end];
         for (rows) |*row| {
             const cells = row.cells.ptr(self.memory)[0..self.size.cols];
@@ -807,17 +888,24 @@ pub const Page = struct {
                 if (cell.style_id != stylepkg.default_id) {
                     id_set.set(cell.style_id);
                 }
-
-                if (cell.hasGrapheme()) {
-                    if (self.lookupGrapheme(cell)) |cps| {
-                        grapheme_bytes += GraphemeAlloc.bytesRequired(u21, cps.len);
-                    }
-                }
             }
         }
         const styles_cap = StyleSet.capacityForCount(id_set.count());
 
-        // Second pass: count hyperlinks and string bytes
+        // Second pass: count grapheme bytes. Cells with equal graphemes
+        // share them, so count each attachment once.
+        id_set = .empty;
+        for (rows) |*row| {
+            if (!row.grapheme) continue;
+            const cells = row.cells.ptr(self.memory)[0..self.size.cols];
+            for (cells) |*cell| {
+                if (!cell.hasGrapheme() or id_set.isSet(cell.attachment_id)) continue;
+                id_set.set(cell.attachment_id);
+                grapheme_bytes += GraphemeAlloc.bytesRequired(u21, self.lookupGrapheme(cell).?.len);
+            }
+        }
+
+        // Third pass: count hyperlinks and string bytes
         // We count both unique hyperlinks (for hyperlink_set) and total
         // hyperlink cells (for hyperlink_map capacity).
         id_set = .empty;
@@ -1021,6 +1109,10 @@ pub const Page = struct {
         } else {
             // We have managed memory, so we have to do a slower copy to
             // get all of that right.
+            //
+            // Equal attachments are often next to each other, so remember
+            // the last one we cloned.
+            var last_attachment: struct { src: AttachmentId = 0, dst: AttachmentId = 0 } = .{};
             for (cells, other_cells) |*dst_cell, *src_cell| {
                 dst_cell.* = src_cell.*;
 
@@ -1029,17 +1121,26 @@ pub const Page = struct {
                 // the page can't fit the new memory.
                 dst_cell.hyperlink = false;
                 dst_cell.style_id = stylepkg.default_id;
+                dst_cell.attachment_id = 0;
                 if (dst_cell.content_tag == .codepoint_grapheme) {
                     dst_cell.content_tag = .codepoint;
                 }
 
-                if (src_cell.hasGrapheme()) {
-                    // Copy the grapheme codepoints
-                    const cps = other.lookupGrapheme(src_cell).?;
+                const src_id = src_cell.attachment_id;
+                if (src_id != 0) {
+                    if (other == self or src_id == last_attachment.src) {
+                        // On the same page we can use the same ID, and
+                        // the last attachment we copied is already here.
+                        const id = if (other == self) src_id else last_attachment.dst;
+                        self.attachments.use(self.memory, id);
+                        dst_cell.attachment_id = id;
+                    } else {
+                        dst_cell.attachment_id = try self.cloneAttachment(other, src_id);
+                        last_attachment = .{ .src = src_id, .dst = dst_cell.attachment_id };
+                    }
 
-                    // Safe to use setGraphemes because we cleared all
-                    // managed memory for our destination cell range.
-                    try self.setGraphemes(dst_row, dst_cell, cps);
+                    dst_cell.content_tag = .codepoint_grapheme;
+                    dst_row.grapheme = true;
                 }
                 if (src_cell.hyperlink) hyperlink: {
                     const id = other.lookupHyperlink(src_cell).?;
@@ -1222,10 +1323,10 @@ pub const Page = struct {
         else
             dst_row.semantic_prompt.combine(src_row.semantic_prompt);
 
-        // Styles are keyed by ID, so copying a cell keeps its style and
-        // ref count exact. Graphemes and hyperlinks are keyed by cell
-        // offset and have to be moved one cell at a time, and placeholders
-        // have to be found to flag the destination row.
+        // Styles and attachments are keyed by ID, so copying a cell keeps
+        // them and their ref counts exact. Hyperlinks are keyed by cell
+        // offset and have to be moved one cell at a time, and graphemes
+        // and placeholders have to be found to flag the destination row.
         if (!src_row.grapheme and
             !src_row.hyperlink and
             !src_row.kitty_virtual_placeholder)
@@ -1235,14 +1336,7 @@ pub const Page = struct {
             // Source has graphemes, hyperlinks or placeholders...
             for (src_cells, dst_cells) |*src, *dst| {
                 dst.* = src.*;
-                if (src.hasGrapheme()) {
-                    // Required for moveGrapheme assertions
-                    dst.content_tag = .codepoint;
-                    self.moveGrapheme(src, dst);
-                    src.content_tag = .codepoint;
-                    dst.content_tag = .codepoint_grapheme;
-                    dst_row.grapheme = true;
-                }
+                if (src.hasGrapheme()) dst_row.grapheme = true;
                 if (src.hyperlink) {
                     dst.hyperlink = false;
                     self.moveHyperlink(src, dst);
@@ -1287,27 +1381,6 @@ pub const Page = struct {
     ) void {
         defer self.assertIntegrity();
 
-        // Graphemes are keyed by cell offset so we do have to move them.
-        // We do this first so that all our grapheme state is correct.
-        if (src.hasGrapheme() or dst.hasGrapheme()) {
-            if (src.hasGrapheme() and !dst.hasGrapheme()) {
-                self.moveGrapheme(src, dst);
-            } else if (!src.hasGrapheme() and dst.hasGrapheme()) {
-                self.moveGrapheme(dst, src);
-            } else {
-                // Both had graphemes, so we have to manually swap
-                const src_offset = getOffset(Cell, self.memory, src);
-                const dst_offset = getOffset(Cell, self.memory, dst);
-                var map = self.grapheme_map.map(self.memory);
-                const src_entry = map.getEntry(src_offset).?;
-                const dst_entry = map.getEntry(dst_offset).?;
-                const src_value = src_entry.value_ptr.*;
-                const dst_value = dst_entry.value_ptr.*;
-                src_entry.value_ptr.* = dst_value;
-                dst_entry.value_ptr.* = src_value;
-            }
-        }
-
         // Hyperlinks are keyed by cell offset.
         if (src.hyperlink or dst.hyperlink) {
             if (src.hyperlink and !dst.hyperlink) {
@@ -1329,8 +1402,8 @@ pub const Page = struct {
         }
 
         // Copy the metadata. Note that we do NOT have to worry about
-        // styles because styles are keyed by ID and we're preserving the
-        // exact ref count and row state here.
+        // styles or attachments because they are keyed by ID and we're
+        // preserving the exact ref count and row state here.
         const old_dst = dst.*;
         dst.* = src.*;
         src.* = old_dst;
@@ -1413,9 +1486,21 @@ pub const Page = struct {
         // Clearing a grapheme or hyperlink also clears the cell's flag,
         // so the scans see the cleared cells as empty.
         if (row.grapheme) {
-            for (cells) |*cell| {
-                if (cell.hasGrapheme())
-                    @call(.always_inline, clearGrapheme, .{ self, cell });
+            // Like styles below, but the released cells lose their
+            // attachments so that the flag scan doesn't see them.
+            const AttachmentMask = Mask(Cell, &.{"attachment_id"}, 4);
+            var i: usize = 0;
+            while (i < cells.len) {
+                const id = cells[i].attachment_id;
+                const j = AttachmentMask.eqlEnd(cells, i + 1, AttachmentMask.pattern(cells[i]));
+                if (id != 0) {
+                    self.releaseAttachment(id, @intCast(j - i));
+                    for (cells[i..j]) |*cell| {
+                        cell.attachment_id = 0;
+                        cell.content_tag = .codepoint;
+                    }
+                }
+                i = j;
             }
             if (emptied) row.grapheme = false else self.updateRowGraphemeFlag(row);
         }
@@ -1727,33 +1812,61 @@ pub const Page = struct {
 
         assert(cell.codepoint() > 0);
         assert(cell.content_tag == .codepoint);
+        if (cps.len == 0) return;
 
-        const cell_offset = getOffset(Cell, self.memory, cell);
-        var map = self.grapheme_map.map(self.memory);
+        cell.attachment_id = try self.addAttachment(cps);
+        cell.content_tag = .codepoint_grapheme;
+        row.grapheme = true;
+    }
+
+    /// Add the attachment with a copy of the grapheme codepoints `cps`
+    /// (up to `grapheme_max_len`), and take a reference to it.
+    fn addAttachment(self: *Page, cps: []const u21) GraphemeError!AttachmentId {
+        assert(cps.len > 0);
         const stored_cps = cps[0..@min(cps.len, grapheme_max_len)];
 
+        // Use an equal attachment if there is one. It's looked up with the
+        // codepoints where they are, so this needs no memory.
+        var value: Attachment = .{ .grapheme_len = @intCast(stored_cps.len) };
+        if (self.attachments.lookupContext(self.memory, value, .{
+            .page = self,
+            .src = @ptrCast(stored_cps.ptr),
+        })) |id| {
+            self.attachments.use(self.memory, id);
+            return id;
+        }
+
+        // The new value owns a copy of the codepoints.
         const slice = self.grapheme_alloc.alloc(u21, self.memory, stored_cps.len) catch |e| {
             comptime assert(@TypeOf(e) == error{OutOfMemory});
             // The grapheme alloc capacity needs to be increased.
             return error.GraphemeAllocOutOfMemory;
         };
-        errdefer self.grapheme_alloc.free(self.memory, slice);
         @memcpy(slice, stored_cps);
+        value.grapheme_cps = getOffset(u21, self.memory, &slice[0]);
 
-        map.putNoClobber(cell_offset, .{
-            .offset = getOffset(u21, self.memory, @ptrCast(slice.ptr)),
-            .len = slice.len,
-        }) catch |e| {
-            comptime assert(@TypeOf(e) == error{OutOfMemory});
-            // The grapheme map capacity needs to be increased.
-            return error.GraphemeMapOutOfMemory;
+        return self.attachments.addContext(self.memory, value, .{ .page = self }) catch |err| {
+            @branchHint(.cold);
+            value.free(self);
+            return switch (err) {
+                error.OutOfMemory => error.AttachmentSetOutOfMemory,
+                error.NeedsRehash => error.AttachmentSetNeedsRehash,
+            };
         };
-        errdefer map.remove(cell_offset);
+    }
 
-        cell.content_tag = .codepoint_grapheme;
-        row.grapheme = true;
+    /// Add the attachment with ID `id` in `other` to this page, and take
+    /// a reference to it. Returns its ID in this page.
+    pub fn cloneAttachment(self: *Page, other: *const Page, id: AttachmentId) GraphemeError!AttachmentId {
+        assert(other != self);
+        const src = other.attachments.get(other.memory, id);
+        return try self.addAttachment(src.grapheme(other.memory));
+    }
 
-        return;
+    /// Release `n` references to the attachment `id`. The last one deletes
+    /// it, which frees its grapheme codepoints.
+    inline fn releaseAttachment(self: *Page, id: AttachmentId, n: AttachmentId) void {
+        self.attachments.releaseMultipleNow(self.memory, id, n, .{ .page = self });
     }
 
     /// Append a codepoint to the given cell as a grapheme. Once the cell has
@@ -1763,93 +1876,31 @@ pub const Page = struct {
 
         if (build_options.slow_runtime_safety) assert(cell.codepoint() != 0);
 
-        const cell_offset = getOffset(Cell, self.memory, cell);
-        var map = self.grapheme_map.map(self.memory);
-
-        // If this cell has no graphemes, we can go faster by knowing we
-        // need to allocate a new grapheme slice and update the map.
-        if (cell.content_tag != .codepoint_grapheme) {
-            const cps = try self.grapheme_alloc.alloc(u21, self.memory, 1);
-            errdefer self.grapheme_alloc.free(self.memory, cps);
-            cps[0] = cp;
-
-            try map.putNoClobber(cell_offset, .{
-                .offset = getOffset(u21, self.memory, @ptrCast(cps.ptr)),
-                .len = 1,
-            });
-            errdefer map.remove(cell_offset);
-
-            cell.content_tag = .codepoint_grapheme;
-            row.grapheme = true;
-
-            return;
-        }
-
-        // The cell already has graphemes. We need to append to the existing
-        // grapheme slice and update the map.
-        assert(row.grapheme);
-
-        const slice = map.getPtr(cell_offset).?;
+        // Other cells may share the attachment, so the cell gets a new one
+        // with the codepoint appended, and releases the old one.
+        const old_id = cell.attachment_id;
+        const old_cps = self.lookupGrapheme(cell) orelse &.{};
 
         // Terminal input is untrusted. In addition to bounding memory, this
-        // prevents repeated chunk growth and copying from becoming quadratic.
-        if (slice.len >= grapheme_max_len) return;
+        // prevents repeated growth and copying from becoming quadratic.
+        if (old_cps.len >= grapheme_max_len) return;
 
-        // If our slice len doesn't divide evenly by the grapheme chunk
-        // length then we can utilize the additional chunk space.
-        if (slice.len % grapheme_chunk_len != 0) {
-            const cps = slice.offset.ptr(self.memory);
-            cps[slice.len] = cp;
-            slice.len += 1;
-            return;
-        }
+        var buf: [grapheme_max_len]u21 = undefined;
+        @memcpy(buf[0..old_cps.len], old_cps);
+        buf[old_cps.len] = cp;
+        cell.attachment_id = self.addAttachment(buf[0 .. old_cps.len + 1]) catch return error.OutOfMemory;
+        if (old_id != 0) self.releaseAttachment(old_id, 1);
 
-        // We are out of chunk space. There is no fast path here. We need
-        // to allocate a larger chunk. This is a very slow path. We expect
-        // most graphemes to fit within our chunk size.
-        const cps = try self.grapheme_alloc.alloc(u21, self.memory, slice.len + 1);
-        errdefer self.grapheme_alloc.free(self.memory, cps);
-        const old_cps = slice.slice(self.memory);
-        fastmem.copy(u21, cps[0..old_cps.len], old_cps);
-        cps[slice.len] = cp;
-        slice.* = .{
-            .offset = getOffset(u21, self.memory, @ptrCast(cps.ptr)),
-            .len = slice.len + 1,
-        };
-
-        // Free our old chunk
-        self.grapheme_alloc.free(self.memory, old_cps);
+        cell.content_tag = .codepoint_grapheme;
+        row.grapheme = true;
     }
 
     /// Returns the codepoints for the given cell. These are the codepoints
     /// in addition to the first codepoint. The first codepoint is NOT
     /// included since it is on the cell itself.
-    pub inline fn lookupGrapheme(self: *const Page, cell: *const Cell) ?[]u21 {
-        const cell_offset = getOffset(Cell, self.memory, cell);
-        const map = self.grapheme_map.map(self.memory);
-        const slice = map.get(cell_offset) orelse return null;
-        return slice.slice(self.memory);
-    }
-
-    /// Move the graphemes from one cell to another. This can't fail
-    /// because we avoid any allocations since we're just moving data.
-    ///
-    /// WARNING: This will NOT change the content_tag on the cells because
-    /// there are scenarios where we want to move graphemes without changing
-    /// the content tag. Callers beware but assertIntegrity should catch this.
-    pub inline fn moveGrapheme(self: *Page, src: *Cell, dst: *Cell) void {
-        if (build_options.slow_runtime_safety) {
-            assert(src.hasGrapheme());
-            assert(!dst.hasGrapheme());
-        }
-
-        const src_offset = getOffset(Cell, self.memory, src);
-        const dst_offset = getOffset(Cell, self.memory, dst);
-        var map = self.grapheme_map.map(self.memory);
-        const entry = map.getEntry(src_offset).?;
-        const value = entry.value_ptr.*;
-        map.removeByPtr(entry.key_ptr);
-        map.putAssumeCapacityNoClobber(dst_offset, value);
+    pub inline fn lookupGrapheme(self: *const Page, cell: *const Cell) ?[]const u21 {
+        if (!cell.hasGrapheme()) return null;
+        return self.attachments.get(self.memory, cell.attachment_id).grapheme(self.memory);
     }
 
     /// Clear the graphemes for a given cell.
@@ -1861,19 +1912,8 @@ pub const Page = struct {
         defer self.assertIntegrity();
         if (build_options.slow_runtime_safety) assert(cell.hasGrapheme());
 
-        // Get our entry in the map, which must exist
-        const cell_offset = getOffset(Cell, self.memory, cell);
-        var map = self.grapheme_map.map(self.memory);
-        const entry = map.getEntry(cell_offset).?;
-
-        // Free our grapheme data
-        const cps = entry.value_ptr.slice(self.memory);
-        self.grapheme_alloc.free(self.memory, cps);
-
-        // Remove the entry
-        map.removeByPtr(entry.key_ptr);
-
-        // Mark that we no longer have graphemes by changing the content tag.
+        self.releaseAttachment(cell.attachment_id, 1);
+        cell.attachment_id = 0;
         cell.content_tag = .codepoint;
     }
 
@@ -1887,16 +1927,17 @@ pub const Page = struct {
         row.grapheme = false;
     }
 
-    /// Returns the number of graphemes in the page. This isn't the byte
-    /// size but the total number of unique cells that have grapheme data.
+    /// Returns the number of unique graphemes in the page. Cells with
+    /// equal graphemes share their data, so this counts it once.
     pub inline fn graphemeCount(self: *const Page) usize {
-        return self.grapheme_map.map(self.memory).count();
+        return self.attachments.count();
     }
 
-    /// Returns the grapheme capacity for the page. This isn't the byte
-    /// size but the number of unique cells that can have grapheme data.
+    /// Returns the number of unique graphemes the page can hold if each
+    /// has at most `grapheme_chunk_len` codepoints after the first, as
+    /// nearly all do.
     pub inline fn graphemeCapacity(self: *const Page) usize {
-        return self.grapheme_map.map(self.memory).capacity();
+        return self.grapheme_alloc.capacityBytes() / grapheme_chunk;
     }
 
     /// Checks if the row contains any styles and sets
@@ -1997,8 +2038,8 @@ pub const Page = struct {
         styles_layout: StyleSet.Layout,
         grapheme_alloc_start: usize,
         grapheme_alloc_layout: GraphemeAlloc.Layout,
-        grapheme_map_start: usize,
-        grapheme_map_layout: GraphemeMap.Layout,
+        attachments_start: usize,
+        attachments_layout: AttachmentSet.Layout,
         string_alloc_start: usize,
         string_alloc_layout: StringAlloc.Layout,
         hyperlink_map_start: usize,
@@ -2047,8 +2088,8 @@ pub const Page = struct {
             .styles_layout = meta.styles_layout,
             .grapheme_alloc_start = meta_start + meta.grapheme_alloc_start,
             .grapheme_alloc_layout = meta.grapheme_alloc_layout,
-            .grapheme_map_start = meta_start + meta.grapheme_map_start,
-            .grapheme_map_layout = meta.grapheme_map_layout,
+            .attachments_start = meta_start + meta.attachments_start,
+            .attachments_layout = meta.attachments_layout,
             .string_alloc_start = meta_start + meta.string_alloc_start,
             .string_alloc_layout = meta.string_alloc_layout,
             .hyperlink_map_start = meta_start + meta.hyperlink_map_start,
@@ -2068,8 +2109,8 @@ pub const Page = struct {
         styles_layout: StyleSet.Layout,
         grapheme_alloc_start: usize,
         grapheme_alloc_layout: GraphemeAlloc.Layout,
-        grapheme_map_start: usize,
-        grapheme_map_layout: GraphemeMap.Layout,
+        attachments_start: usize,
+        attachments_layout: AttachmentSet.Layout,
         string_alloc_start: usize,
         string_alloc_layout: StringAlloc.Layout,
         hyperlink_set_start: usize,
@@ -2083,11 +2124,27 @@ pub const Page = struct {
         pub const alignment = @max(
             StyleSet.base_align.toByteUnits(),
             GraphemeAlloc.base_align.toByteUnits(),
-            GraphemeMap.base_align.toByteUnits(),
+            AttachmentSet.base_align.toByteUnits(),
             StringAlloc.base_align.toByteUnits(),
             hyperlink.Set.base_align.toByteUnits(),
             hyperlink.Map.base_align.toByteUnits(),
         );
+
+        /// The attachment set holds an attachment for each chunk of
+        /// `grapheme_alloc`, since each attachment owns at least one. It
+        /// reuses dead IDs only while fewer than 90% of them are live, and
+        /// changing an attachment adds the new one before it releases the
+        /// old one, so it gets room for some more.
+        fn attachmentsLayout(cap: Capacity) AttachmentSet.Layout {
+            const chunks = graphemeAllocLayout(cap).bitmap_count *
+                GraphemeAlloc.bitmap_bit_size;
+            if (chunks == 0) return .init(0);
+            return .init(AttachmentSet.capacityForCount(chunks + chunks / 9 + 2));
+        }
+
+        fn graphemeAllocLayout(cap: Capacity) GraphemeAlloc.Layout {
+            return GraphemeAlloc.layout(@min(cap.grapheme_bytes, grapheme_bytes_max));
+        }
 
         /// Compute the layout of the block for the given capacity.
         pub fn init(cap: Capacity) MetaLayout {
@@ -2095,23 +2152,16 @@ pub const Page = struct {
             const styles_start = 0;
             const styles_end = styles_start + styles_layout.total_size;
 
-            const grapheme_alloc_layout = GraphemeAlloc.layout(cap.grapheme_bytes);
+            const grapheme_alloc_layout = graphemeAllocLayout(cap);
             const grapheme_alloc_start = alignForward(usize, styles_end, GraphemeAlloc.base_align.toByteUnits());
             const grapheme_alloc_end = grapheme_alloc_start + grapheme_alloc_layout.total_size;
 
-            const grapheme_count: usize = count: {
-                if (cap.grapheme_bytes == 0) break :count 0;
-                // Use divCeil to match GraphemeAlloc.layout() which uses alignForward,
-                // ensuring grapheme_map has capacity when grapheme_alloc has chunks.
-                const base = std.math.divCeil(usize, cap.grapheme_bytes, grapheme_chunk) catch unreachable;
-                break :count std.math.ceilPowerOfTwo(usize, base) catch unreachable;
-            };
-            const grapheme_map_layout = GraphemeMap.layout(@intCast(grapheme_count));
-            const grapheme_map_start = alignForward(usize, grapheme_alloc_end, GraphemeMap.base_align.toByteUnits());
-            const grapheme_map_end = grapheme_map_start + grapheme_map_layout.total_size;
+            const attachments_layout = attachmentsLayout(cap);
+            const attachments_start = alignForward(usize, grapheme_alloc_end, AttachmentSet.base_align.toByteUnits());
+            const attachments_end = attachments_start + attachments_layout.total_size;
 
             const string_layout = StringAlloc.layout(cap.string_bytes);
-            const string_start = alignForward(usize, grapheme_map_end, StringAlloc.base_align.toByteUnits());
+            const string_start = alignForward(usize, attachments_end, StringAlloc.base_align.toByteUnits());
             const string_end = string_start + string_layout.total_size;
 
             // The set and the map are sized independently: the set
@@ -2134,8 +2184,8 @@ pub const Page = struct {
                 .styles_layout = styles_layout,
                 .grapheme_alloc_start = grapheme_alloc_start,
                 .grapheme_alloc_layout = grapheme_alloc_layout,
-                .grapheme_map_start = grapheme_map_start,
-                .grapheme_map_layout = grapheme_map_layout,
+                .attachments_start = attachments_start,
+                .attachments_layout = attachments_layout,
                 .string_alloc_start = string_start,
                 .string_alloc_layout = string_layout,
                 .hyperlink_set_start = hyperlink_set_start,
@@ -2194,7 +2244,8 @@ pub const Capacity = struct {
     /// unique hyperlinks on many cells or many hyperlinks on a few.
     hyperlink_cells: size.HyperlinkCountInt = hyperlink_cells_default,
 
-    /// Number of bytes to allocate for grapheme data.
+    /// Number of bytes to allocate for grapheme data, up to a limit
+    /// (see `grapheme_bytes_max`).
     grapheme_bytes: size.GraphemeBytesInt = grapheme_bytes_default,
 
     /// Number of bytes to allocate for strings.
@@ -2586,7 +2637,11 @@ pub const Cell = packed struct(u64) {
     /// boundary points for content.
     semantic_content: SemanticContent = .output,
 
-    _padding: u16 = 0,
+    /// The cell's attachment in the page's attachment set, or zero if it
+    /// has none. A cell has one exactly when its content tag is
+    /// `codepoint_grapheme`. Like the style ID, copying a cell within a
+    /// page copies a reference, so the copy must `use` it.
+    attachment_id: AttachmentId = 0,
 
     pub const ContentTag = enum(u2) {
         /// A single codepoint, could be zero to be empty cell.
@@ -2680,7 +2735,7 @@ pub const Cell = packed struct(u64) {
         .style_id = .{ .type_name = "GhosttyStyleId" },
         .wide = .{ .type_name = "GhosttyCellWide" },
         .semantic_content = .{ .type_name = "GhosttyCellSemanticContent" },
-        ._padding = .{ .omit = true },
+        .attachment_id = .{ .omit = true },
     } });
 
     /// The backing integer of this packed struct. Prefer this over
@@ -3641,6 +3696,39 @@ test "Page appendGrapheme small" {
     try testing.expect(!rac.cell.hasGrapheme());
 }
 
+test "Page appendGrapheme to a shared grapheme" {
+    var page = try Page.init(.{
+        .cols = 10,
+        .rows = 10,
+        .styles = 8,
+    });
+    defer page.deinit();
+
+    const row = page.getRow(0);
+    const a = page.getRowAndCell(0, 0).cell;
+    const b = page.getRowAndCell(1, 0).cell;
+    a.* = .init(0x09);
+    b.* = .init(0x09);
+    row.markWritten(2);
+
+    // Equal graphemes share their data.
+    try page.appendGrapheme(row, a, 0x0A);
+    try page.appendGrapheme(row, b, 0x0A);
+    try testing.expectEqual(a.attachment_id, b.attachment_id);
+    try testing.expectEqual(1, page.graphemeCount());
+
+    // Appending to one leaves the other as it was.
+    try page.appendGrapheme(row, b, 0x0B);
+    try testing.expectEqualSlices(u21, &.{0x0A}, page.lookupGrapheme(a).?);
+    try testing.expectEqualSlices(u21, &.{ 0x0A, 0x0B }, page.lookupGrapheme(b).?);
+    try testing.expectEqual(2, page.graphemeCount());
+
+    // The memory is free as soon as no cell uses it.
+    page.clearCells(row, 0, 2, .{});
+    try testing.expectEqual(0, page.graphemeCount());
+    try testing.expectEqual(0, page.grapheme_alloc.usedBytes(page.memory));
+}
+
 test "Page appendGrapheme larger than chunk" {
     var page = try Page.init(.{
         .cols = 10,
@@ -4314,7 +4402,9 @@ test "Page cloneRowFrom partial grapheme in non-copied source region" {
             try page.appendGrapheme(rac.row, rac.cell, 0x0A);
         }
     }
-    try testing.expectEqual(@as(usize, 2), page.graphemeCount());
+
+    // The graphemes are equal, so they share their data.
+    try testing.expectEqual(@as(usize, 1), page.graphemeCount());
 
     // Clone
     var page2 = try Page.init(.{
@@ -4417,7 +4507,9 @@ test "Page cloneRowFrom partial grapheme in non-copied dest region" {
             try testing.expect(rac.row.grapheme);
         }
     }
-    try testing.expectEqual(@as(usize, 2), page2.graphemeCount());
+
+    // The kept graphemes are equal, so they share their data.
+    try testing.expectEqual(@as(usize, 1), page2.graphemeCount());
 }
 
 test "Page cloneRowFrom partial hyperlink in same page copy" {
