@@ -2744,7 +2744,9 @@ const RowBuilder = struct {
         // placeholder cell can be a plain character with no style.
         const placeholder_row = build_options.kitty_graphics and
             page_row.kitty_virtual_placeholder;
-        if (!page_row.managedMemory() and !placeholder_row) return;
+
+        // Hyperlinks need nothing here: the raw cells have their flag.
+        if (!page_row.styled and !page_row.grapheme and !placeholder_row) return;
 
         // Get the cells in the page that may be nonzero.
         const page_cells: []const page.Cell = p.getContentCells(page_row);
@@ -2829,6 +2831,13 @@ const RowBuilder = struct {
 
         const Mask = if (graphemes or placeholders) CellSpecialMask else CellStyleMask;
 
+        // Cells with equal graphemes share an attachment, and are often
+        // next to each other, so copy the last one's codepoints once.
+        var last_grapheme: struct {
+            id: page.AttachmentId = 0,
+            cps: []const u21 = &.{},
+        } = .{};
+
         var x: usize = 0;
         while (x < n) {
             const cell = page_cells[x];
@@ -2879,12 +2888,16 @@ const RowBuilder = struct {
             if (grapheme or placeholders) {
                 for (start..x) |cx| {
                     const cps: []const u21 = if (grapheme) cps: {
-                        const cps = try arena_alloc.dupe(
-                            u21,
-                            p.lookupGrapheme(&page_cells[cx]) orelse &.{},
-                        );
-                        cells_grapheme[cx] = cps;
-                        break :cps cps;
+                        const id = page_cells[cx].attachment_id;
+                        if (id != last_grapheme.id) last_grapheme = .{
+                            .id = id,
+                            .cps = try arena_alloc.dupe(
+                                u21,
+                                p.lookupGrapheme(&page_cells[cx]) orelse &.{},
+                            ),
+                        };
+                        cells_grapheme[cx] = last_grapheme.cps;
+                        break :cps last_grapheme.cps;
                     } else &.{};
 
                     // A placeholder can be a plain cell, or leave out its row
