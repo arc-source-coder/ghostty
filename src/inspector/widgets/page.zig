@@ -187,16 +187,15 @@ pub fn managedMemory(page: *const Page) void {
         _ = cimgui.c.ImGui_TableSetColumnIndex(3);
         cimgui.c.ImGui_Text("%d", page.string_alloc.capacityBytes());
 
-        const hyperlink_map = page.hyperlink_map.map(page.memory);
         cimgui.c.ImGui_TableNextRow();
         _ = cimgui.c.ImGui_TableSetColumnIndex(0);
-        cimgui.c.ImGui_Text("Hyperlink Map");
+        cimgui.c.ImGui_Text("Attachments");
         _ = cimgui.c.ImGui_TableSetColumnIndex(1);
-        widgets.helpMarker("Maps cell positions to hyperlink IDs.");
+        widgets.helpMarker("Graphemes and hyperlinks of cells. Cells with equal ones share an entry.");
         _ = cimgui.c.ImGui_TableSetColumnIndex(2);
-        cimgui.c.ImGui_Text("%d", hyperlink_map.count());
+        cimgui.c.ImGui_Text("%d", page.attachments.count());
         _ = cimgui.c.ImGui_TableSetColumnIndex(3);
-        cimgui.c.ImGui_Text("%d", hyperlink_map.capacity());
+        cimgui.c.ImGui_Text("%d", page.attachments.layout.cap);
 
         cimgui.c.ImGui_TableNextRow();
         _ = cimgui.c.ImGui_TableSetColumnIndex(0);

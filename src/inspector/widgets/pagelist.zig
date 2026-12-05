@@ -26,7 +26,7 @@ pub const Inspector = struct {
         cimgui.c.ImGui_TextWrapped(
             "PageList manages the backing pages that hold scrollback and the active " ++
                 "terminal grid. Each page is a contiguous memory buffer with its " ++
-                "own rows, cells, style set, grapheme map, and hyperlink storage.",
+                "own rows, cells, style set, grapheme and hyperlink attachments, and hyperlink storage.",
         );
 
         if (cimgui.c.ImGui_CollapsingHeader(

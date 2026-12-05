@@ -1283,17 +1283,16 @@ fn applyCell(
 
     storeCell(cell, @bitCast(wire));
 
-    if (link_encoded != 0) link: {
+    // Only text can be linked: other cells never have a hyperlink, and
+    // paths such as reflow copy them without their managed memory.
+    if (link_encoded != 0 and cell.content_tag == .codepoint) link: {
         const link_native = hyperlink_remap.get(link_encoded);
         if (link_native == 0) break :link;
 
-        // setHyperlink records the cell mapping but intentionally does not
-        // increment the set's reference count. If its map is full, undo our
-        // reference and leave this cell unlinked.
-        page.hyperlink_set.use(page.memory, link_native);
-        page.setHyperlink(row, cell, link_native) catch {
-            page.hyperlink_set.release(page.memory, link_native);
-        };
+        // The cell takes its own reference. It has no grapheme yet, so
+        // this only fails with crafted hash collisions, and then the cell
+        // stays unlinked.
+        page.setHyperlink(row, cell, link_native) catch {};
     }
 }
 
@@ -1654,7 +1653,6 @@ test "grid golden encoding and decoding" {
         .rows = 4,
         .styles = 0,
         .hyperlink_bytes = 0,
-        .hyperlink_cells = 0,
         .grapheme_bytes = 64,
         .string_bytes = 0,
     };

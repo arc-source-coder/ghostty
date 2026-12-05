@@ -1690,7 +1690,8 @@ const ReflowCursor = struct {
     /// page change goes through init() which resets this.
     style_cache: StyleCache,
 
-    /// Like `style_cache`, for attachments.
+    /// Like `style_cache`, for attachments (graphemes and hyperlinks).
+    /// A link's cells share one.
     attachment_cache: AttachmentCache,
 
     /// Memoizes the capacity adjustment for new destination pages
@@ -2455,7 +2456,7 @@ const ReflowCursor = struct {
         // not leave dangling memory but otherwise we gracefully degrade
         // into some functional but not strictly correct cell.
 
-        // Copy grapheme data.
+        // Copy grapheme and hyperlink data.
         if (cell.attachment_id != 0) attachment: {
             if (self.attachment_cache.src_page == src_page and
                 self.attachment_cache.src_id == cell.attachment_id)
@@ -2480,7 +2481,7 @@ const ReflowCursor = struct {
 
                         // There is no reasonable behavior we can take
                         // here so we have an error level log. We recover
-                        // by dropping the grapheme.
+                        // by dropping the grapheme and hyperlink.
                         log.err("cloneAttachment failed after capacity increase err={}", .{err});
                         if (comptime std.debug.runtime_safety) {
                             // Force a crash with safe builds.
@@ -2497,137 +2498,14 @@ const ReflowCursor = struct {
             }
 
             self.page_cell.attachment_id = self.attachment_cache.dst_id;
-            self.page_cell.content_tag = .codepoint_grapheme;
-            self.page_row.grapheme = true;
-        }
-
-        // Copy hyperlink data.
-        if (cell.hyperlink) hyperlink: {
-            const src_id = src_page.lookupHyperlink(cell).?;
-            const src_link = src_page.hyperlink_set.get(src_page.memory, src_id);
-
-            // If our page can't support an additional cell
-            // with a hyperlink then we increase capacity.
-            if (self.page.hyperlinkCount() >= self.page.hyperlinkCapacity()) {
-                try self.increaseCapacity(list, .hyperlink_cells);
+            if (cell.hasGrapheme()) {
+                self.page_cell.content_tag = .codepoint_grapheme;
+                self.page_row.grapheme = true;
             }
-
-            // Ensure that the string alloc has sufficient capacity
-            // to dupe the link (and the ID if it's not implicit).
-            // Grow our capacity until the hyperlink fits.
-            while (!self.hyperlinkStringsFit(src_link)) {
-                try self.increaseCapacity(list, .string_bytes);
+            if (cell.hyperlink) {
+                self.page_cell.hyperlink = true;
+                self.page_row.hyperlink = true;
             }
-
-            const dst_link = src_link.dupe(
-                src_page,
-                self.page,
-            ) catch |err| {
-                // This shouldn't fail since we did a capacity
-                // check above.
-                log.err("link dupe failed with capacity check err={}", .{err});
-                if (comptime std.debug.runtime_safety) {
-                    // Force a crash with safe builds.
-                    unreachable;
-                }
-
-                break :hyperlink;
-            };
-
-            const dst_id = self.page.hyperlink_set.addWithIdContext(
-                self.page.memory,
-                dst_link,
-                src_id,
-                .{ .page = self.page },
-            ) catch |err| id: {
-                // Always free our original link in case the increaseCap
-                // call fails so we aren't leaking memory.
-                dst_link.free(self.page);
-
-                // If the add failed then the set needs to grow, which
-                // increasing the hyperlink cap does. `NeedsRehash` only
-                // happens if the set's bookkeeping is wrong (safe builds
-                // panic instead), and increasing capacity with no
-                // actual change rebuilds it.
-                try self.increaseCapacity(list, switch (err) {
-                    error.OutOfMemory => .hyperlink_bytes,
-                    error.NeedsRehash => null,
-                });
-
-                // The increaseCapacity call above swapped self.page
-                // for a new page, so the string capacity check done
-                // before the first dupe no longer applies. Re-establish
-                // it against the current page before duping again.
-                while (!self.hyperlinkStringsFit(src_link)) {
-                    try self.increaseCapacity(list, .string_bytes);
-                }
-
-                // We need to recreate the link into the new page.
-                const dst_link2 = src_link.dupe(
-                    src_page,
-                    self.page,
-                ) catch |err2| {
-                    // This shouldn't fail since we did a capacity
-                    // check above.
-                    log.err("link dupe failed with capacity check err={}", .{err2});
-                    if (comptime std.debug.runtime_safety) {
-                        // Force a crash with safe builds.
-                        unreachable;
-                    }
-
-                    break :hyperlink;
-                };
-
-                // We assume this one will succeed. We dupe the link
-                // again, and don't have to worry about the other one
-                // because increasing the capacity naturally clears up
-                // any managed memory not associated with a cell yet.
-                break :id self.page.hyperlink_set.addWithIdContext(
-                    self.page.memory,
-                    dst_link2,
-                    src_id,
-                    .{ .page = self.page },
-                ) catch |err2| {
-                    // This shouldn't happen since we increased capacity
-                    // above so we handle it like the other similar
-                    // cases and log it, crash in safe builds, and
-                    // remove the hyperlink in unsafe builds.
-                    log.err(
-                        "addWithIdContext failed after capacity increase err={}",
-                        .{err2},
-                    );
-                    if (comptime std.debug.runtime_safety) {
-                        // Force a crash with safe builds.
-                        unreachable;
-                    }
-
-                    dst_link2.free(self.page);
-                    break :hyperlink;
-                };
-            } orelse src_id;
-
-            // We expect this to succeed due to the hyperlinkCapacity
-            // check we did before. If it doesn't succeed let's
-            // log it, crash (in safe builds), and clear our state.
-            self.page.setHyperlink(
-                self.page_row,
-                self.page_cell,
-                dst_id,
-            ) catch |err| {
-                log.err(
-                    "setHyperlink failed after capacity increase err={}",
-                    .{err},
-                );
-                if (comptime std.debug.runtime_safety) {
-                    // Force a crash with safe builds.
-                    unreachable;
-                }
-
-                // Unsafe builds we throw away hyperlink data!
-                self.page.hyperlink_set.release(self.page.memory, dst_id);
-                self.page_cell.hyperlink = false;
-                break :hyperlink;
-            };
         }
 
         // Copy style data.
@@ -2815,43 +2693,6 @@ const ReflowCursor = struct {
         self.* = .init(node);
         self.cursorAbsolute(old_x, old_y);
         self.total_rows = old_total_rows;
-    }
-
-    /// True if the string allocator of the current page can fit the
-    /// allocations that duping the given source hyperlink performs.
-    /// The test allocations are freed before returning.
-    ///
-    /// This must mirror the exact allocation pattern of
-    /// hyperlink.PageEntry.dupe: the URI and the explicit ID (if any)
-    /// are allocated separately. The string allocator rounds every
-    /// allocation up to its chunk size and requires each allocation to
-    /// be contiguous, so a single combined allocation of the total byte
-    /// length can succeed where the two separate allocations performed
-    /// by dupe would fail.
-    fn hyperlinkStringsFit(
-        self: *const ReflowCursor,
-        src_link: *const hyperlink.PageEntry,
-    ) bool {
-        const uri_buf = self.page.string_alloc.alloc(
-            u8,
-            self.page.memory,
-            src_link.uri.len,
-        ) catch return false;
-        defer self.page.string_alloc.free(self.page.memory, uri_buf);
-
-        switch (src_link.id) {
-            .implicit => {},
-            .explicit => |v| {
-                const id_buf = self.page.string_alloc.alloc(
-                    u8,
-                    self.page.memory,
-                    v.len,
-                ) catch return false;
-                self.page.string_alloc.free(self.page.memory, id_buf);
-            },
-        }
-
-        return true;
     }
 
     /// True if this cursor is at the bottom of the page by capacity,
@@ -4445,11 +4286,9 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
 ///      still used the dimension. Usage varies from page to page even
 ///      when the output is steady, and a few light pages should not
 ///      throw away capacity that the next heavy page will need again.
-///      Random OSC 8 output, for example, puts between 700 and 10000
-///      linked cells on a page, and with a one-page memory about one
-///      page in nine shrank the hyperlink map after a light page and
-///      grew it again, copying the whole page, on the next heavy one.
-///      Remembering three pages makes that about one page in ninety.
+///      With random OSC 8 output, for example, a one-page memory let a
+///      light page shrink the link storage that the next heavy page grew
+///      again, copying the whole page.
 ///      If `last` and the page before it used none of a dimension,
 ///      only the page before `last` counts, so output that stops using
 ///      a dimension gets standard pages again as quickly as before.
@@ -4510,7 +4349,6 @@ fn growCapacity(self: *const PageList, last: *List.Node) GrowCapacity {
             "grapheme_bytes",
             "string_bytes",
             "hyperlink_bytes",
-            "hyperlink_cells",
         }) |f| {
             // A page that uses a dimension at all may just be a light
             // page of a steady stream, and so may a single page that
@@ -4572,14 +4410,12 @@ const GrowHint = struct {
         grapheme_bytes: bool,
         string_bytes: bool,
         hyperlink_bytes: bool,
-        hyperlink_cells: bool,
 
         pub const all: Used = .{
             .styles = true,
             .grapheme_bytes = true,
             .string_bytes = true,
             .hyperlink_bytes = true,
-            .hyperlink_cells = true,
         };
 
         pub fn init(usage: Page.Usage) Used {
@@ -4588,7 +4424,6 @@ const GrowHint = struct {
                 .grapheme_bytes = usage.grapheme_bytes.used > 0,
                 .string_bytes = usage.string_bytes.used > 0,
                 .hyperlink_bytes = usage.hyperlink_set.used > 0,
-                .hyperlink_cells = usage.hyperlink_map.used > 0,
             };
         }
     };
@@ -4615,7 +4450,6 @@ fn growHint(self: *const PageList) ?Capacity {
         acc.grapheme_bytes = @max(acc.grapheme_bytes, hint.grapheme_bytes);
         acc.string_bytes = @max(acc.string_bytes, hint.string_bytes);
         acc.hyperlink_bytes = @max(acc.hyperlink_bytes, hint.hyperlink_bytes);
-        acc.hyperlink_cells = @max(acc.hyperlink_cells, hint.hyperlink_cells);
         result = acc.*;
     }
     return result;
@@ -4700,11 +4534,10 @@ fn utilizationCapacity(self: *const PageList, node: *List.Node) Capacity {
         .max = std.math.maxInt(size.StringBytesInt),
     }));
 
-    // Hyperlinks have two tables with their own capacity fields: the
-    // set of unique hyperlinks, sized in bytes, and the map from cells
-    // to hyperlinks, sized in cells. Like `Capacity.styles`, the set's
-    // field is not a count, so `hyperlinkBytesForCount` converts the
-    // number of hyperlinks we want into bytes.
+    // The set of unique hyperlinks is sized in bytes. Like
+    // `Capacity.styles`, its field is not a count, so
+    // `hyperlinkBytesForCount` converts the number of hyperlinks we
+    // want into bytes.
     //
     // A page that has any links carries a set of at least
     // `hyperlink_set_carry_min` items. The number of unique links on a
@@ -4724,13 +4557,6 @@ fn utilizationCapacity(self: *const PageList, node: *List.Node) Capacity {
                 headroom(usage.hyperlink_set.used),
                 hyperlink_set_carry_min,
             )),
-        .max = std.math.maxInt(size.HyperlinkCountInt),
-    }));
-    cap.hyperlink_cells = @intCast(DimensionUsage.nextCapacity(.{
-        .prev = prev.hyperlink_cells,
-        .standard = cap.hyperlink_cells,
-        .usage = usage.hyperlink_map,
-        .request = headroom(usage.hyperlink_map.used),
         .max = std.math.maxInt(size.HyperlinkCountInt),
     }));
 
@@ -4834,7 +4660,6 @@ pub const IncreaseCapacity = enum {
     styles,
     grapheme_bytes,
     hyperlink_bytes,
-    hyperlink_cells,
     string_bytes,
 
     /// Returns the capacity dimension that must be increased for the
@@ -4859,10 +4684,6 @@ pub const IncreaseCapacity = enum {
             // Increase hyperlink set memory
             error.HyperlinkSetOutOfMemory,
             => .hyperlink_bytes,
-
-            // Increase hyperlink map memory
-            error.HyperlinkMapOutOfMemory,
-            => .hyperlink_cells,
 
             // Increase grapheme memory, which also grows the
             // attachment set
@@ -5000,10 +4821,6 @@ pub fn increaseCapacity(
                     .hyperlink_bytes => Page.hyperlinkBytesForCount(
                         usage.hyperlink_set.used,
                     ),
-
-                    // The map's field is a cell count, the same unit
-                    // as its usage.
-                    .hyperlink_cells => usage.hyperlink_map.used,
                 };
                 if (used == 0 or page.size.rows == 0) break :project;
 
@@ -5032,12 +4849,6 @@ pub fn increaseCapacity(
 
                     // One unique hyperlink on every row.
                     .hyperlink_bytes => Page.hyperlinkBytesForCount(cap.rows),
-
-                    // One linked cell on every row, so the bound is 32
-                    // linked cells per row: a link the length of a
-                    // typical URI or path on every row fits in one
-                    // growth, and a page of fully linked rows takes two.
-                    .hyperlink_cells => cap.rows,
 
                     // One URI of up to 64 bytes on every row. Most URIs
                     // are about 40 to 80 bytes.
@@ -13232,8 +13043,8 @@ test "PageList increaseCapacity hyperlinks grows once for one link per row" {
                     error.SetNeedsRehash => unreachable,
                 };
 
-                // Every cell of the link holds one reference to it. The
-                // first comes from insertHyperlink.
+                // The cells take their own reference to the link.
+                defer page.hyperlink_set.release(page.memory, id);
                 for (0..link_cells) |x| {
                     const rac = page.getRowAndCell(x, y);
                     rac.cell.* = .{
@@ -13241,11 +13052,7 @@ test "PageList increaseCapacity hyperlinks grows once for one link per row" {
                         .content = .{ .codepoint = .{ .data = 'A' } },
                     };
                     rac.row.markWritten(x + 1);
-                    if (x > 0) page.hyperlink_set.use(page.memory, id);
-                    page.setHyperlink(rac.row, rac.cell, id) catch {
-                        page.hyperlink_set.release(page.memory, id);
-                        break :dim .hyperlink_cells;
-                    };
+                    try page.setHyperlink(rac.row, rac.cell, id);
                 }
 
                 break;
@@ -13261,74 +13068,11 @@ test "PageList increaseCapacity hyperlinks grows once for one link per row" {
     const page = s.pages.first.?.page();
     try testing.expectEqual(std_cap.rows, page.size.rows);
     try testing.expectEqual(std_cap.rows, page.hyperlink_set.count());
-    try testing.expectEqual(std_cap.rows * link_cells, page.hyperlinkCount());
+    try testing.expectEqual(std_cap.rows, page.attachments.count());
     try testing.expectEqual(1, grows.get(.hyperlink_bytes));
-    try testing.expectEqual(1, grows.get(.hyperlink_cells));
     try testing.expectEqual(1, grows.get(.string_bytes));
     try testing.expectEqual(0, grows.get(.styles));
     try testing.expectEqual(0, grows.get(.grapheme_bytes));
-}
-
-test "PageList increaseCapacity hyperlink map grows hyperlink_cells only" {
-    // Filling the hyperlink map with one link grows the map's capacity
-    // and leaves the set's alone, and the other way around.
-    const testing = std.testing;
-    const alloc = testing.allocator;
-
-    var s = try init(alloc, .{ .cols = 80, .rows = 24, .max_size = null });
-    defer s.deinit();
-
-    const std_cap = initialCapacity(s.cols);
-    try testing.expectEqual(std_cap, s.pages.first.?.capacity());
-
-    // One link on every cell of the page until the map is full.
-    {
-        const page = s.pages.first.?.page();
-        const id = try page.insertHyperlink(.{
-            .id = .{ .implicit = 1 },
-            .uri = "http://example.com",
-        });
-        var linked: usize = 0;
-        outer: for (0..s.rows) |y| {
-            for (0..s.cols) |x| {
-                const rac = page.getRowAndCell(x, y);
-                rac.cell.* = .{
-                    .content_tag = .codepoint,
-                    .content = .{ .codepoint = .{ .data = 'A' } },
-                };
-                rac.row.markWritten(x + 1);
-                if (linked > 0) page.hyperlink_set.use(page.memory, id);
-                page.setHyperlink(rac.row, rac.cell, id) catch |err| {
-                    try testing.expectEqual(error.HyperlinkMapOutOfMemory, err);
-                    page.hyperlink_set.release(page.memory, id);
-                    break :outer;
-                };
-                linked += 1;
-            }
-        }
-        try testing.expectEqual(page.hyperlinkCapacity(), linked);
-        try testing.expectEqual(1, page.hyperlink_set.count());
-    }
-
-    const node = try s.increaseCapacity(s.pages.first.?, .hyperlink_cells);
-    const cap = node.capacity();
-    try testing.expect(cap.hyperlink_cells > std_cap.hyperlink_cells);
-    try testing.expectEqual(std_cap.hyperlink_bytes, cap.hyperlink_bytes);
-    try testing.expectEqual(std_cap.string_bytes, cap.string_bytes);
-    try testing.expectEqual(std_cap.styles, cap.styles);
-    try testing.expectEqual(std_cap.grapheme_bytes, cap.grapheme_bytes);
-
-    // The map holds every link and still has room: the projection
-    // sized it for the whole page at the measured density.
-    const page = node.page();
-    try testing.expect(page.hyperlinkCount() < page.hyperlinkCapacity());
-    try testing.expectEqual(1, page.hyperlink_set.count());
-
-    // Growing the set does not touch the map.
-    const node2 = try s.increaseCapacity(node, .hyperlink_bytes);
-    const cap2 = node2.capacity();
-    try testing.expectEqual(cap.hyperlink_cells, cap2.hyperlink_cells);
-    try testing.expect(cap2.hyperlink_bytes > cap.hyperlink_bytes);
 }
 
 test "PageList utilizationCapacity carries a minimum hyperlink set" {
@@ -13373,14 +13117,12 @@ test "PageList utilizationCapacity carries a minimum hyperlink set" {
     }
     const cap = s.utilizationCapacity(s.pages.first.?);
     try testing.expect(cap.hyperlink_bytes >= Page.hyperlinkBytesForCount(hyperlink_set_carry_min));
-    try testing.expectEqual(std_cap.hyperlink_cells, cap.hyperlink_cells);
 }
 
 test "PageList grow carries one link per row onto pooled pages" {
     // A stream with a short unique link on every row fills the set with
-    // one link per row and the map with a few cells per row. The next
-    // page carries that capacity, which fits a pool item with most of
-    // its rows, so the pages stay pooled.
+    // one link per row. The next page carries that capacity, which fits
+    // a pool item with most of its rows, so the pages stay pooled.
     const testing = std.testing;
     const alloc = testing.allocator;
 
@@ -13408,6 +13150,7 @@ test "PageList grow carries one link per row onto pooled pages" {
                     error.SetOutOfMemory => break :dim .hyperlink_bytes,
                     error.SetNeedsRehash => unreachable,
                 };
+                defer p.hyperlink_set.release(p.memory, id);
                 for (0..link_cells) |x| {
                     const rac = p.getRowAndCell(x, y);
                     rac.cell.* = .{
@@ -13415,11 +13158,7 @@ test "PageList grow carries one link per row onto pooled pages" {
                         .content = .{ .codepoint = .{ .data = 'A' } },
                     };
                     rac.row.markWritten(x + 1);
-                    if (x > 0) p.hyperlink_set.use(p.memory, id);
-                    p.setHyperlink(rac.row, rac.cell, id) catch {
-                        p.hyperlink_set.release(p.memory, id);
-                        break :dim .hyperlink_cells;
-                    };
+                    try p.setHyperlink(rac.row, rac.cell, id);
                 }
                 break;
             };
@@ -13430,9 +13169,7 @@ test "PageList grow carries one link per row onto pooled pages" {
     }
 
     // Every page after the first carried a larger hyperlink capacity
-    // and is still pooled with most of the standard rows. (At 120
-    // columns this is 348 of 397 rows, with about 50 KB of hyperlink
-    // set, map, and string storage.)
+    // and is still pooled with most of the standard rows.
     var it = s.pages.first.?.next;
     var n: usize = 0;
     while (it) |node| : (it = node.next) {
@@ -13440,7 +13177,6 @@ test "PageList grow carries one link per row onto pooled pages" {
         try testing.expectEqual(.pool, node.owned);
         const cap = node.capacity();
         try testing.expect(cap.hyperlink_bytes > std_cap.hyperlink_bytes);
-        try testing.expect(cap.hyperlink_cells > std_cap.hyperlink_cells);
         try testing.expect(@as(usize, cap.rows) * 5 >= @as(usize, std_cap.rows) * 4);
     }
     try testing.expectEqual(3, n);
@@ -15827,7 +15563,6 @@ test "PageList eraseRow hyperlink-dense row crosses page boundary" {
             };
             rac.row.markWritten(x + 1);
             try page.setHyperlink(rac.row, rac.cell, id);
-            page.hyperlink_set.use(page.memory, id);
         }
     }
 
@@ -15941,7 +15676,6 @@ test "PageList eraseRowBounded hyperlink-dense row crosses page boundary" {
             };
             rac.row.markWritten(x + 1);
             try page.setHyperlink(rac.row, rac.cell, id);
-            page.hyperlink_set.use(page.memory, id);
         }
     }
 
@@ -20789,7 +20523,7 @@ test "PageList clears history" {
 
 test "PageList resize reflow grapheme capacity exceeded" {
     // This test verifies that when reflowing content with many graphemes,
-    // the grapheme map capacity is correctly increased when needed.
+    // the grapheme capacity is correctly increased when needed.
     const testing = std.testing;
     const alloc = testing.allocator;
 
@@ -21871,7 +21605,6 @@ test "PageList increaseCapacity from zero-capacity dimensions" {
     try testing.expectEqual(0, node.capacity().grapheme_bytes);
     try testing.expectEqual(0, node.capacity().string_bytes);
     try testing.expectEqual(0, node.capacity().hyperlink_bytes);
-    try testing.expectEqual(0, node.capacity().hyperlink_cells);
 
     // Increasing each dimension from zero must actually grow it.
     // Regression: 0 * 2 == 0 used to "succeed" without growing,
@@ -21884,8 +21617,6 @@ test "PageList increaseCapacity from zero-capacity dimensions" {
     try testing.expect(node.capacity().string_bytes > 0);
     node = try s.increaseCapacity(node, .hyperlink_bytes);
     try testing.expect(node.capacity().hyperlink_bytes > 0);
-    node = try s.increaseCapacity(node, .hyperlink_cells);
-    try testing.expect(node.capacity().hyperlink_cells > 0);
 
     // Increasing a non-zero dimension still doubles.
     const styles = node.capacity().styles;
@@ -22485,6 +22216,7 @@ test "PageList split preserves hyperlinks" {
         };
         rac.row.markWritten(1);
         try page.setHyperlink(rac.row, rac.cell, hyperlink_id);
+        page.hyperlink_set.release(page.memory, hyperlink_id);
     }
 
     // Split at row 5
@@ -22748,18 +22480,16 @@ test "PageList scaleUsage" {
         .styles = .{ .used = 300, .capacity = 1000 },
         .grapheme_bytes = .{ .used = 0, .capacity = 4096 },
         .string_bytes = .{ .used = 3000, .capacity = 8192 },
-        .hyperlink_set = .{ .used = 50, .capacity = 100 },
-        .hyperlink_map = .{ .used = 90, .capacity = 100 },
+        .hyperlink_set = .{ .used = 90, .capacity = 100 },
     };
 
     // 450 rows scaled to 600: every amount used grows by a third, and
-    // the hyperlink map is capped at its capacity.
+    // the hyperlink set is capped at its capacity.
     const up = scaleUsage(usage, 450, 600);
     try testing.expectEqual(400, up.styles.used);
     try testing.expectEqual(0, up.grapheme_bytes.used);
     try testing.expectEqual(4000, up.string_bytes.used);
-    try testing.expectEqual(66, up.hyperlink_set.used);
-    try testing.expectEqual(100, up.hyperlink_map.used);
+    try testing.expectEqual(100, up.hyperlink_set.used);
     try testing.expectEqual(1000, up.styles.capacity);
 
     // Scaling to fewer rows shrinks the amounts. A page with no rows

@@ -96,9 +96,10 @@ pub const grapheme_bytes_default = grapheme_count_default * grapheme_chunk;
 pub const AttachmentId = size.CellCountInt;
 
 /// Data that few cells have, stored outside the cell: the codepoints of a
-/// grapheme cluster after the first. A cell refers to it by
-/// `Cell.attachment_id`. Cells with equal attachments share one entry,
-/// which is reference counted like a style.
+/// grapheme cluster after the first, and a hyperlink. A cell refers to it
+/// by `Cell.attachment_id`. Cells with equal attachments share one entry,
+/// which is reference counted like a style. For example, all the cells of
+/// a link without graphemes share one attachment.
 ///
 /// An attachment is immutable once added. To change a cell's attachment,
 /// add the new value and release the old one.
@@ -108,6 +109,10 @@ pub const Attachment = struct {
     grapheme_cps: Offset(u21) = .{},
     grapheme_len: u8 = 0,
 
+    /// The hyperlink in `Page.hyperlink_set`, or zero if none. The
+    /// attachment holds one reference to it.
+    hyperlink: hyperlink.Id = 0,
+
     comptime {
         assert(grapheme_max_len <= std.math.maxInt(u8));
     }
@@ -116,9 +121,10 @@ pub const Attachment = struct {
         return self.grapheme_cps.ptr(base)[0..self.grapheme_len];
     }
 
-    /// Free the memory the attachment owns.
+    /// Free the memory the attachment owns and release its hyperlink.
     fn free(self: Attachment, page: *Page) void {
         if (self.grapheme_len > 0) page.grapheme_alloc.free(page.memory, self.grapheme(page.memory));
+        if (self.hyperlink != 0) page.hyperlink_set.release(page.memory, self.hyperlink);
     }
 };
 
@@ -141,13 +147,15 @@ const AttachmentSet = RefCountedSet(
 
         pub fn hash(self: *const @This(), a: Attachment) u64 {
             var hasher = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&hasher, a.hyperlink);
             hasher.update(std.mem.sliceAsBytes(a.grapheme(self.src orelse self.page.?.memory.ptr)));
             return hasher.final();
         }
 
         pub fn eql(self: *const @This(), a: Attachment, b: Attachment) bool {
             const base = self.page.?.memory;
-            return std.mem.eql(u21, a.grapheme(self.src orelse base.ptr), b.grapheme(base));
+            return a.hyperlink == b.hyperlink and
+                std.mem.eql(u21, a.grapheme(self.src orelse base.ptr), b.grapheme(base));
         }
 
         pub fn deleted(self: *const @This(), a: Attachment) void {
@@ -158,14 +166,18 @@ const AttachmentSet = RefCountedSet(
 
 /// The most grapheme memory a page has, however much its capacity asks
 /// for. The attachment set has room for an attachment per grapheme chunk
-/// (see `MetaLayout.attachmentsLayout`), and its IDs limit its size, so
-/// more chunks could fill it before the grapheme memory runs out.
+/// and per hyperlink (see `MetaLayout.attachmentsLayout`), and its IDs
+/// limit its size, so more chunks could fill it before the grapheme
+/// memory runs out.
 pub const grapheme_bytes_max = max: {
     // The most attachments the largest set holds, less the room that
-    // `attachmentsLayout` adds.
+    // `attachmentsLayout` adds and the most hyperlinks a page has.
     const set_max = AttachmentSet.Layout.init(std.math.maxInt(AttachmentId) + 1).cap - 1;
     const n = (set_max - 2) * 9 / 10;
-    const chunks = n / GraphemeAlloc.bitmap_bit_size * GraphemeAlloc.bitmap_bit_size;
+    const hyperlinks_max = hyperlink.Set.Layout.init(
+        std.math.maxInt(size.HyperlinkCountInt) / @sizeOf(hyperlink.Set.Item),
+    ).cap;
+    const chunks = (n - hyperlinks_max) / GraphemeAlloc.bitmap_bit_size * GraphemeAlloc.bitmap_bit_size;
     break :max chunks * grapheme_chunk;
 };
 
@@ -190,16 +202,6 @@ pub const string_bytes_default = string_count_default * string_chunk;
 /// Default number of unique hyperlinks we support.
 const hyperlink_count_default = 4;
 const hyperlink_bytes_default = hyperlink_count_default * @sizeOf(hyperlink.Set.Item);
-
-/// The number of linked cells per unique hyperlink that the default
-/// capacity assumes. The hyperlink map is sized from
-/// `Capacity.hyperlink_cells` on its own, so this only derives the
-/// default below and converts the single hyperlink capacity hint in
-/// snapshots, which predates `hyperlink_cells`, to and from both fields.
-pub const hyperlink_cell_multiplier = 16;
-
-/// Default number of cells with a hyperlink we support.
-const hyperlink_cells_default = hyperlink_count_default * hyperlink_cell_multiplier;
 
 /// The alignment of the start of a page's cell array. Align it to a cache
 /// line so that row cells always start on a cache line. This avoids
@@ -276,18 +278,17 @@ pub const Page = struct {
     grapheme_alloc: GraphemeAlloc,
 
     /// The attachments of the cells in this page (see `Attachment`). The
-    /// set has room for an attachment per grapheme chunk, the most that
-    /// `grapheme_alloc` can hold, so it never runs out before that does.
+    /// set has room for an attachment per grapheme chunk and one per
+    /// hyperlink, so it never runs out before `grapheme_alloc` or
+    /// `hyperlink_set` does.
     attachments: AttachmentSet,
 
     /// The available set of styles in use on this page.
     styles: StyleSet,
 
-    /// The structures used for tracking hyperlinks within the page.
-    /// The map maps cell offsets to hyperlink IDs and the IDs are in
-    /// the ref counted set. The strings within the hyperlink structures
+    /// The unique hyperlinks within the page. Cells refer to them through
+    /// their attachments. The strings within the hyperlink structures
     /// are allocated in the string allocator.
-    hyperlink_map: hyperlink.Map,
     hyperlink_set: hyperlink.Set,
 
     /// The current dimensions of the page. The capacity may be larger
@@ -375,10 +376,6 @@ pub const Page = struct {
                 buf.add(l.attachments_start),
                 l.attachments_layout,
                 .{},
-            ),
-            .hyperlink_map = .initAssumeZeroed(
-                buf.add(l.hyperlink_map_start),
-                l.hyperlink_map_layout,
             ),
             .hyperlink_set = .initAssumeZeroed(
                 buf.add(l.hyperlink_set_start),
@@ -569,30 +566,55 @@ pub const Page = struct {
             }
 
             for (cells, 0..) |*cell, x| {
-                if (cell.hasGrapheme()) {
-                    // If a cell has grapheme data, it must have an
-                    // attachment. Accessing it with `get` asserts that
-                    // the attachment is live.
-                    if (cell.attachment_id == 0) {
+                if (cell.attachment_id != 0) {
+                    // The attachment must be live, which `get` asserts,
+                    // and match the cell's grapheme tag and hyperlink flag.
+                    const a = self.attachments.get(self.memory, cell.attachment_id);
+                    if (cell.hasGrapheme() != (a.grapheme_len > 0)) {
                         log.warn(
-                            "page integrity violation y={} x={} grapheme data missing",
+                            "page integrity violation y={} x={} grapheme tag doesn't match attachment",
                             .{ y, x },
                         );
-                        return IntegrityError.MissingGraphemeData;
+                        return if (cell.hasGrapheme())
+                            IntegrityError.MissingGraphemeData
+                        else
+                            IntegrityError.UnmarkedGraphemeCell;
                     }
-                    _ = self.attachments.get(self.memory, cell.attachment_id);
+                    if (cell.hyperlink != (a.hyperlink != 0)) {
+                        log.warn(
+                            "page integrity violation y={} x={} hyperlink flag doesn't match attachment",
+                            .{ y, x },
+                        );
+                        return if (cell.hyperlink)
+                            IntegrityError.MissingHyperlinkData
+                        else
+                            IntegrityError.UnmarkedHyperlinkCell;
+                    }
 
-                    graphemes_seen += 1;
                     const gop = try attachments_seen.getOrPut(cell.attachment_id);
                     if (!gop.found_existing) gop.value_ptr.* = 0;
                     gop.value_ptr.* += 1;
-                } else if (cell.attachment_id != 0) {
-                    // It should not have grapheme data if it isn't marked.
+                } else if (cell.hasGrapheme()) {
                     log.warn(
-                        "page integrity violation y={} x={} cell not marked as grapheme",
+                        "page integrity violation y={} x={} grapheme data missing",
                         .{ y, x },
                     );
-                    return IntegrityError.UnmarkedGraphemeCell;
+                    return IntegrityError.MissingGraphemeData;
+                } else if (cell.hyperlink) {
+                    log.warn(
+                        "page integrity violation y={} x={} hyperlink data missing",
+                        .{ y, x },
+                    );
+                    return IntegrityError.MissingHyperlinkData;
+                }
+
+                if (cell.hasGrapheme()) graphemes_seen += 1;
+                if (cell.hyperlink and !row.hyperlink) {
+                    log.warn(
+                        "page integrity violation y={} x={} row not marked as hyperlink",
+                        .{ y, x },
+                    );
+                    return IntegrityError.UnmarkedHyperlinkRow;
                 }
 
                 if (cell.style_id != stylepkg.default_id) {
@@ -614,41 +636,6 @@ pub const Page = struct {
                     const gop = try styles_seen.getOrPut(cell.style_id);
                     if (!gop.found_existing) gop.value_ptr.* = 0;
                     gop.value_ptr.* += 1;
-                }
-
-                if (cell.hyperlink) {
-                    const id = self.lookupHyperlink(cell) orelse {
-                        log.warn(
-                            "page integrity violation y={} x={} hyperlink data missing",
-                            .{ y, x },
-                        );
-                        return IntegrityError.MissingHyperlinkData;
-                    };
-
-                    if (!row.hyperlink) {
-                        log.warn(
-                            "page integrity violation y={} x={} row not marked as hyperlink",
-                            .{ y, x },
-                        );
-                        return IntegrityError.UnmarkedHyperlinkRow;
-                    }
-
-                    const gop = try hyperlinks_seen.getOrPut(id);
-                    if (!gop.found_existing) gop.value_ptr.* = 0;
-                    gop.value_ptr.* += 1;
-
-                    // Hyperlink ID should be valid. This just straight crashes
-                    // if this fails due to assertions.
-                    _ = self.hyperlink_set.get(self.memory, id);
-                } else {
-                    // It should not have hyperlink data if it isn't marked
-                    if (self.lookupHyperlink(cell) != null) {
-                        log.warn(
-                            "page integrity violation y={} x={} cell not marked as hyperlink",
-                            .{ y, x },
-                        );
-                        return IntegrityError.UnmarkedHyperlinkCell;
-                    }
                 }
 
                 switch (cell.wide) {
@@ -713,10 +700,18 @@ pub const Page = struct {
             }
         }
 
-        // Verify all our attachments have the correct ref count.
+        // Verify all our attachments have the correct ref count. Each
+        // attachment holds one reference to its hyperlink.
         {
             var it = attachments_seen.iterator();
             while (it.next()) |entry| {
+                const link = self.attachments.get(self.memory, entry.key_ptr.*).hyperlink;
+                if (link != 0) {
+                    const gop = try hyperlinks_seen.getOrPut(link);
+                    if (!gop.found_existing) gop.value_ptr.* = 0;
+                    gop.value_ptr.* += 1;
+                }
+
                 const ref_count = self.attachments.refCount(self.memory, entry.key_ptr.*);
                 if (ref_count < entry.value_ptr.*) {
                     log.warn(
@@ -747,6 +742,8 @@ pub const Page = struct {
         {
             var it = hyperlinks_seen.iterator();
             while (it.next()) |entry| {
+                // The hyperlink must be live, which `get` asserts.
+                _ = self.hyperlink_set.get(self.memory, entry.key_ptr.*);
                 const ref_count = self.hyperlink_set.refCount(self.memory, entry.key_ptr.*);
                 if (ref_count < entry.value_ptr.*) {
                     log.warn(
@@ -831,12 +828,11 @@ pub const Page = struct {
         StringAllocOutOfMemory,
         HyperlinkSetOutOfMemory,
         HyperlinkSetNeedsRehash,
-        HyperlinkMapOutOfMemory,
     };
 
     /// Errors from adding an attachment. The attachment set has room for
-    /// every attachment the page's graphemes can need, so its errors only
-    /// happen with crafted hash collisions.
+    /// every attachment the page's graphemes and hyperlinks can need, so
+    /// its errors only happen with crafted hash collisions.
     pub const GraphemeError = error{
         GraphemeAllocOutOfMemory,
         AttachmentSetOutOfMemory,
@@ -905,33 +901,23 @@ pub const Page = struct {
             }
         }
 
-        // Third pass: count hyperlinks and string bytes
-        // We count both unique hyperlinks (for hyperlink_set) and total
-        // hyperlink cells (for hyperlink_map capacity).
+        // Third pass: count unique hyperlinks and their string bytes.
         id_set = .empty;
-        var hyperlink_cells: usize = 0;
         for (rows) |*row| {
+            if (!row.hyperlink) continue;
             const cells = row.cells.ptr(self.memory)[0..self.size.cols];
             for (cells) |*cell| {
-                if (cell.hyperlink) {
-                    hyperlink_cells += 1;
-                    if (self.lookupHyperlink(cell)) |id| {
-                        // Only count each unique hyperlink once for set sizing
-                        if (!id_set.isSet(id)) {
-                            id_set.set(id);
+                const id = self.lookupHyperlink(cell) orelse continue;
+                if (id_set.isSet(id)) continue;
+                id_set.set(id);
 
-                            // Get the hyperlink entry to compute string bytes
-                            const entry = self.hyperlink_set.get(self.memory, id);
-                            string_bytes += StringAlloc.bytesRequired(u8, entry.uri.len);
-
-                            switch (entry.id) {
-                                .implicit => {},
-                                .explicit => |slice| {
-                                    string_bytes += StringAlloc.bytesRequired(u8, slice.len);
-                                },
-                            }
-                        }
-                    }
+                const entry = self.hyperlink_set.get(self.memory, id);
+                string_bytes += StringAlloc.bytesRequired(u8, entry.uri.len);
+                switch (entry.id) {
+                    .implicit => {},
+                    .explicit => |slice| {
+                        string_bytes += StringAlloc.bytesRequired(u8, slice.len);
+                    },
                 }
             }
         }
@@ -940,22 +926,12 @@ pub const Page = struct {
 
         // All the intCasts below are safe because we should have a
         // capacity strictly less than or equal to this page's capacity.
-        //
-        // The one exception is the linked cell count: the hyperlink map
-        // rounds `hyperlink_cells` up (load factor, then a power of
-        // two), so a page can hold more linked cells than its field
-        // says. This clamps to the field's range; the rounding gives
-        // the resulting map room for the count that was clamped away.
         return .{
             .cols = self.size.cols,
             .rows = @intCast(y_end - y_start),
             .styles = @intCast(styles_cap),
             .grapheme_bytes = @intCast(grapheme_bytes),
             .hyperlink_bytes = @intCast(hyperlink_bytes),
-            .hyperlink_cells = @intCast(@min(
-                hyperlink_cells,
-                std.math.maxInt(size.HyperlinkCountInt),
-            )),
             .string_bytes = @intCast(string_bytes),
         };
     }
@@ -1110,8 +1086,8 @@ pub const Page = struct {
             // We have managed memory, so we have to do a slower copy to
             // get all of that right.
             //
-            // Equal attachments are often next to each other, so remember
-            // the last one we cloned.
+            // Equal attachments, such as the cells of a link, are often
+            // next to each other, so remember the last one we cloned.
             var last_attachment: struct { src: AttachmentId = 0, dst: AttachmentId = 0 } = .{};
             for (cells, other_cells) |*dst_cell, *src_cell| {
                 dst_cell.* = src_cell.*;
@@ -1139,74 +1115,14 @@ pub const Page = struct {
                         last_attachment = .{ .src = src_id, .dst = dst_cell.attachment_id };
                     }
 
-                    dst_cell.content_tag = .codepoint_grapheme;
-                    dst_row.grapheme = true;
-                }
-                if (src_cell.hyperlink) hyperlink: {
-                    const id = other.lookupHyperlink(src_cell).?;
-
-                    // Fast-path: same page we can add with the same id.
-                    if (other == self) {
-                        self.hyperlink_set.use(self.memory, id);
-                        try self.setHyperlink(dst_row, dst_cell, id);
-                        break :hyperlink;
+                    if (src_cell.hasGrapheme()) {
+                        dst_cell.content_tag = .codepoint_grapheme;
+                        dst_row.grapheme = true;
                     }
-
-                    // Slow-path: get the hyperlink from the other page,
-                    // add it, and migrate.
-
-                    // If our page can't support an additional cell with
-                    // a hyperlink then we have to return an error.
-                    if (self.hyperlinkCount() >= self.hyperlinkCapacity()) {
-                        // The hyperlink map capacity needs to be increased.
-                        return error.HyperlinkMapOutOfMemory;
+                    if (src_cell.hyperlink) {
+                        dst_cell.hyperlink = true;
+                        dst_row.hyperlink = true;
                     }
-
-                    const other_link = other.hyperlink_set.get(other.memory, id);
-                    const dst_id = dst_id: {
-                        // First check if the link already exists in our page,
-                        // and increment its refcount if so, since we're about
-                        // to use it.
-                        if (self.hyperlink_set.lookupContext(
-                            self.memory,
-                            other_link.*,
-                            .{ .page = self, .src_page = @constCast(other) },
-                        )) |i| {
-                            self.hyperlink_set.use(self.memory, i);
-                            break :dst_id i;
-                        }
-
-                        // If we don't have this link in our page yet then
-                        // we need to clone it over and add it to our set.
-
-                        // Clone the link.
-                        const dst_link = other_link.dupe(other, self) catch |e| {
-                            comptime assert(@TypeOf(e) == error{OutOfMemory});
-                            // The string alloc capacity needs to be increased.
-                            return error.StringAllocOutOfMemory;
-                        };
-
-                        // Add it, preferring to use the same ID as the other
-                        // page, since this *probably* speeds up full-page
-                        // clones.
-                        //
-                        // TODO(qwerasd): verify the assumption that `addWithId`
-                        // is ever actually useful, I think it may not be.
-                        break :dst_id self.hyperlink_set.addWithIdContext(
-                            self.memory,
-                            dst_link,
-                            id,
-                            .{ .page = self },
-                        ) catch |e| switch (e) {
-                            // The hyperlink set capacity needs to be increased.
-                            error.OutOfMemory => return error.HyperlinkSetOutOfMemory,
-
-                            // The hyperlink set needs to be rehashed.
-                            error.NeedsRehash => return error.HyperlinkSetNeedsRehash,
-                        } orelse id;
-                    };
-
-                    try self.setHyperlink(dst_row, dst_cell, dst_id);
                 }
                 if (src_cell.style_id != stylepkg.default_id) style: {
                     dst_row.styled = true;
@@ -1324,25 +1240,16 @@ pub const Page = struct {
             dst_row.semantic_prompt.combine(src_row.semantic_prompt);
 
         // Styles and attachments are keyed by ID, so copying a cell keeps
-        // them and their ref counts exact. Hyperlinks are keyed by cell
-        // offset and have to be moved one cell at a time, and graphemes
-        // and placeholders have to be found to flag the destination row.
-        if (!src_row.grapheme and
-            !src_row.hyperlink and
-            !src_row.kitty_virtual_placeholder)
+        // them and their ref counts exact. Graphemes, hyperlinks, and
+        // placeholders only have to be found to flag the destination row.
+        fastmem.copy(Cell, dst_cells, src_cells);
+        if (src_row.grapheme or
+            src_row.hyperlink or
+            src_row.kitty_virtual_placeholder)
         {
-            fastmem.copy(Cell, dst_cells, src_cells);
-        } else {
-            // Source has graphemes, hyperlinks or placeholders...
-            for (src_cells, dst_cells) |*src, *dst| {
-                dst.* = src.*;
+            for (src_cells) |*src| {
                 if (src.hasGrapheme()) dst_row.grapheme = true;
-                if (src.hyperlink) {
-                    dst.hyperlink = false;
-                    self.moveHyperlink(src, dst);
-                    dst.hyperlink = true;
-                    dst_row.hyperlink = true;
-                }
+                if (src.hyperlink) dst_row.hyperlink = true;
                 if (comptime build_options.kitty_graphics) {
                     if (src.codepoint() == kitty.graphics.unicode.placeholder) {
                         dst_row.kitty_virtual_placeholder = true;
@@ -1380,26 +1287,6 @@ pub const Page = struct {
         dst: *Cell,
     ) void {
         defer self.assertIntegrity();
-
-        // Hyperlinks are keyed by cell offset.
-        if (src.hyperlink or dst.hyperlink) {
-            if (src.hyperlink and !dst.hyperlink) {
-                self.moveHyperlink(src, dst);
-            } else if (!src.hyperlink and dst.hyperlink) {
-                self.moveHyperlink(dst, src);
-            } else {
-                // Both had hyperlinks, so we have to manually swap
-                const src_offset = getOffset(Cell, self.memory, src);
-                const dst_offset = getOffset(Cell, self.memory, dst);
-                var map = self.hyperlink_map.map(self.memory);
-                const src_entry = map.getEntry(src_offset).?;
-                const dst_entry = map.getEntry(dst_offset).?;
-                const src_value = src_entry.value_ptr.*;
-                const dst_value = dst_entry.value_ptr.*;
-                src_entry.value_ptr.* = dst_value;
-                dst_entry.value_ptr.* = src_value;
-            }
-        }
 
         // Copy the metadata. Note that we do NOT have to worry about
         // styles or attachments because they are keyed by ID and we're
@@ -1483,11 +1370,11 @@ pub const Page = struct {
     /// the row. This is out of line so that clearCells stays small for rows
     /// without managed memory.
     fn releaseCells(self: *Page, row: *Row, cells: []Cell, emptied: bool) void {
-        // Clearing a grapheme or hyperlink also clears the cell's flag,
-        // so the scans see the cleared cells as empty.
-        if (row.grapheme) {
+        if (row.grapheme or row.hyperlink) {
             // Like styles below, but the released cells lose their
-            // attachments so that the flag scan doesn't see them.
+            // attachments, grapheme tags, and hyperlink flags so that
+            // the flag scans see them as empty. A link's cells share
+            // an attachment, so most runs are long.
             const AttachmentMask = Mask(Cell, &.{"attachment_id"}, 4);
             var i: usize = 0;
             while (i < cells.len) {
@@ -1498,19 +1385,18 @@ pub const Page = struct {
                     for (cells[i..j]) |*cell| {
                         cell.attachment_id = 0;
                         cell.content_tag = .codepoint;
+                        cell.hyperlink = false;
                     }
                 }
                 i = j;
             }
-            if (emptied) row.grapheme = false else self.updateRowGraphemeFlag(row);
-        }
-
-        if (row.hyperlink) {
-            for (cells) |*cell| {
-                if (cell.hyperlink)
-                    @call(.always_inline, clearHyperlink, .{ self, cell });
+            if (emptied) {
+                row.grapheme = false;
+                row.hyperlink = false;
+            } else {
+                if (row.grapheme) self.updateRowGraphemeFlag(row);
+                if (row.hyperlink) self.updateRowHyperlinkFlag(row);
             }
-            if (emptied) row.hyperlink = false else self.updateRowHyperlinkFlag(row);
         }
 
         if (row.styled) {
@@ -1557,27 +1443,23 @@ pub const Page = struct {
 
     /// Returns the hyperlink ID for the given cell.
     pub inline fn lookupHyperlink(self: *const Page, cell: *const Cell) ?hyperlink.Id {
-        const cell_offset = getOffset(Cell, self.memory, cell);
-        const map = self.hyperlink_map.map(self.memory);
-        return map.get(cell_offset);
+        if (!cell.hyperlink) return null;
+        return self.attachments.get(self.memory, cell.attachment_id).hyperlink;
     }
 
-    /// Clear the hyperlink from the given cell.
+    /// Clear the hyperlink from the given cell. The cell must not have a
+    /// grapheme, so that this can't fail: clear it first.
     ///
     /// In order to update the hyperlink flag on the row, call
     /// `updateRowHyperlinkFlag` after you finish clearing any
     /// hyperlinks in the row.
     pub fn clearHyperlink(self: *Page, cell: *Cell) void {
         defer self.assertIntegrity();
+        if (!cell.hyperlink) return;
+        assert(!cell.hasGrapheme());
 
-        // Get our ID
-        const cell_offset = getOffset(Cell, self.memory, cell);
-        var map = self.hyperlink_map.map(self.memory);
-        const entry = map.getEntry(cell_offset) orelse return;
-
-        // Release our usage of this, free memory, unset flag
-        self.hyperlink_set.release(self.memory, entry.value_ptr.*);
-        map.removeByPtr(entry.key_ptr);
+        self.releaseAttachment(cell.attachment_id, 1);
+        cell.attachment_id = 0;
         cell.hyperlink = false;
     }
 
@@ -1686,117 +1568,47 @@ pub const Page = struct {
         return id;
     }
 
-    /// Set the hyperlink for the given cell. If the cell already has a
-    /// hyperlink, then this will handle memory management and refcount
-    /// update for the prior hyperlink.
+    /// Set the hyperlink for the given cell, replacing any it has. The
+    /// cell takes its own reference to the hyperlink.
     ///
-    /// DOES NOT increment the reference count for the new hyperlink!
-    ///
-    /// Caller is responsible for updating the refcount in the hyperlink
-    /// set as necessary by calling `use` if the id was not acquired with
-    /// `add`.
-    pub inline fn setHyperlink(self: *Page, row: *Row, cell: *Cell, id: hyperlink.Id) error{HyperlinkMapOutOfMemory}!void {
+    /// A cell with a grapheme gets a copy of it, which can fail if the
+    /// grapheme memory is full. The cell is unchanged then.
+    pub fn setHyperlink(self: *Page, row: *Row, cell: *Cell, id: hyperlink.Id) GraphemeError!void {
         defer self.assertIntegrity();
 
-        const cell_offset = getOffset(Cell, self.memory, cell);
-        var map = self.hyperlink_map.map(self.memory);
-        const gop = map.getOrPut(cell_offset) catch |e| {
-            comptime assert(@TypeOf(e) == error{OutOfMemory});
-            // The hyperlink map capacity needs to be increased.
-            return error.HyperlinkMapOutOfMemory;
-        };
-
-        if (gop.found_existing) {
-            // Always release the old hyperlink, because even if it's actually
-            // the same as the one we're setting, we'd end up double-counting
-            // if we left the reference count be, because the caller does not
-            // know whether it's the same and will have increased the count
-            // outside of this function.
-            self.hyperlink_set.release(self.memory, gop.value_ptr.*);
-
-            // If the hyperlink matches then we don't need to do anything.
-            if (gop.value_ptr.* == id) {
-                // It is possible for cell hyperlink to be false but row
-                // must never be false. The cell hyperlink can be false because
-                // in Terminal.print we clear the hyperlink for the cursor cell
-                // before writing the cell again, so if someone prints over
-                // a cell with a matching hyperlink this state can happen.
-                // This is tested in Terminal.zig.
-                assert(row.hyperlink);
-                cell.hyperlink = true;
-                return;
-            }
+        if (self.lookupHyperlink(cell) != id) {
+            try self.replaceAttachment(cell, self.lookupGrapheme(cell) orelse &.{}, id);
         }
-
-        // Set the hyperlink on the cell and in the map.
-        gop.value_ptr.* = id;
         cell.hyperlink = true;
         row.hyperlink = true;
     }
 
-    /// The number of cells that can still get a hyperlink before the
-    /// hyperlink map is full (see `setHyperlinkRun`).
-    pub inline fn hyperlinkCellsFree(self: *const Page) usize {
-        const map = self.hyperlink_map.map(self.memory);
-        return map.maxLoad() - map.count();
-    }
-
-    /// Link a run of freshly written cells in `row` to the hyperlink `id`:
-    /// one map entry per cell and one reference per cell, exactly what
-    /// `setHyperlink` and a `use` per cell would do, in bulk.
+    /// Link a run of freshly written cells in `row` to the hyperlink `id`,
+    /// like `setHyperlink` on each, in bulk. The cells must have their
+    /// hyperlink flag set and no attachment. They all share one.
     ///
-    /// The cells must already have their hyperlink flag set and must not
-    /// have had a hyperlink before they were written, so none of them has
-    /// a map entry (no old reference to release). The map must have room
-    /// for every cell (see `hyperlinkCellsFree`); it can't grow here.
+    /// This can only fail with crafted hash collisions (see
+    /// `GraphemeError`), and then drops the hyperlink from the cells.
     pub fn setHyperlinkRun(
         self: *Page,
         row: *Row,
-        cells: []const Cell,
+        cells: []Cell,
         id: hyperlink.Id,
     ) void {
         defer self.assertIntegrity();
-        assert(cells.len <= self.hyperlinkCellsFree());
 
-        var map = self.hyperlink_map.map(self.memory);
+        const attachment = self.addAttachment(&.{}, id) catch |err| {
+            @branchHint(.cold);
+            log.warn("dropping hyperlink of {} cells err={}", .{ cells.len, err });
+            for (cells) |*cell| cell.hyperlink = false;
+            return;
+        };
+        self.attachments.useMultiple(self.memory, attachment, @intCast(cells.len - 1));
         for (cells) |*cell| {
-            map.putAssumeCapacityNoClobber(getOffset(Cell, self.memory, cell), id);
+            assert(cell.hyperlink and cell.attachment_id == 0);
+            cell.attachment_id = attachment;
         }
         row.hyperlink = true;
-        self.hyperlink_set.useMultiple(self.memory, id, @intCast(cells.len));
-    }
-
-    /// Move the hyperlink from one cell to another. This can't fail
-    /// because we avoid any allocations since we're just moving data.
-    /// Destination must NOT have a hyperlink.
-    inline fn moveHyperlink(self: *Page, src: *Cell, dst: *Cell) void {
-        assert(src.hyperlink);
-        assert(!dst.hyperlink);
-
-        const src_offset = getOffset(Cell, self.memory, src);
-        const dst_offset = getOffset(Cell, self.memory, dst);
-        var map = self.hyperlink_map.map(self.memory);
-        const entry = map.getEntry(src_offset).?;
-        const value = entry.value_ptr.*;
-        map.removeByPtr(entry.key_ptr);
-        map.putAssumeCapacityNoClobber(dst_offset, value);
-
-        // NOTE: We must not set src/dst.hyperlink here because this
-        // function is used in various cases where we swap cell contents
-        // and its unsafe. The flip side: the caller must be careful
-        // to set the proper cell state to represent the move.
-    }
-
-    /// Returns the number of hyperlinks in the page. This isn't the byte
-    /// size but the total number of unique cells that have hyperlink data.
-    pub inline fn hyperlinkCount(self: *const Page) usize {
-        return self.hyperlink_map.map(self.memory).count();
-    }
-
-    /// Returns the hyperlink capacity for the page. This isn't the byte
-    /// size but the number of unique cells that can have hyperlink data.
-    pub inline fn hyperlinkCapacity(self: *const Page) usize {
-        return self.hyperlink_map.map(self.memory).maxLoad();
     }
 
     /// Set the graphemes for the given cell. This asserts that the cell
@@ -1814,20 +1626,43 @@ pub const Page = struct {
         assert(cell.content_tag == .codepoint);
         if (cps.len == 0) return;
 
-        cell.attachment_id = try self.addAttachment(cps);
+        try self.replaceAttachment(cell, cps, self.lookupHyperlink(cell) orelse 0);
         cell.content_tag = .codepoint_grapheme;
         row.grapheme = true;
     }
 
+    /// Give `cell` the attachment with a copy of the grapheme codepoints
+    /// `cps` and the hyperlink `link`, which must be live, and release its
+    /// old attachment. `cps` may be the old attachment's. Updating the
+    /// cell's grapheme tag and hyperlink flag is up to the caller. On
+    /// error the cell keeps its old attachment.
+    fn replaceAttachment(
+        self: *Page,
+        cell: *Cell,
+        cps: []const u21,
+        link: hyperlink.Id,
+    ) GraphemeError!void {
+        const old = cell.attachment_id;
+        cell.attachment_id = if (cps.len == 0 and link == 0)
+            0
+        else
+            try self.addAttachment(cps, link);
+        if (old != 0) self.releaseAttachment(old, 1);
+    }
+
     /// Add the attachment with a copy of the grapheme codepoints `cps`
-    /// (up to `grapheme_max_len`), and take a reference to it.
-    fn addAttachment(self: *Page, cps: []const u21) GraphemeError!AttachmentId {
-        assert(cps.len > 0);
+    /// (up to `grapheme_max_len`) and the hyperlink `link`, which must be
+    /// live, and take a reference to it.
+    fn addAttachment(self: *Page, cps: []const u21, link: hyperlink.Id) GraphemeError!AttachmentId {
+        assert(cps.len > 0 or link != 0);
         const stored_cps = cps[0..@min(cps.len, grapheme_max_len)];
 
         // Use an equal attachment if there is one. It's looked up with the
         // codepoints where they are, so this needs no memory.
-        var value: Attachment = .{ .grapheme_len = @intCast(stored_cps.len) };
+        var value: Attachment = .{
+            .grapheme_len = @intCast(stored_cps.len),
+            .hyperlink = link,
+        };
         if (self.attachments.lookupContext(self.memory, value, .{
             .page = self,
             .src = @ptrCast(stored_cps.ptr),
@@ -1836,14 +1671,18 @@ pub const Page = struct {
             return id;
         }
 
-        // The new value owns a copy of the codepoints.
-        const slice = self.grapheme_alloc.alloc(u21, self.memory, stored_cps.len) catch |e| {
-            comptime assert(@TypeOf(e) == error{OutOfMemory});
-            // The grapheme alloc capacity needs to be increased.
-            return error.GraphemeAllocOutOfMemory;
-        };
-        @memcpy(slice, stored_cps);
-        value.grapheme_cps = getOffset(u21, self.memory, &slice[0]);
+        // The new value owns a copy of the codepoints and a reference to
+        // the hyperlink.
+        if (stored_cps.len > 0) {
+            const slice = self.grapheme_alloc.alloc(u21, self.memory, stored_cps.len) catch |e| {
+                comptime assert(@TypeOf(e) == error{OutOfMemory});
+                // The grapheme alloc capacity needs to be increased.
+                return error.GraphemeAllocOutOfMemory;
+            };
+            @memcpy(slice, stored_cps);
+            value.grapheme_cps = getOffset(u21, self.memory, &slice[0]);
+        }
+        if (link != 0) self.hyperlink_set.use(self.memory, link);
 
         return self.attachments.addContext(self.memory, value, .{ .page = self }) catch |err| {
             @branchHint(.cold);
@@ -1857,14 +1696,62 @@ pub const Page = struct {
 
     /// Add the attachment with ID `id` in `other` to this page, and take
     /// a reference to it. Returns its ID in this page.
-    pub fn cloneAttachment(self: *Page, other: *const Page, id: AttachmentId) GraphemeError!AttachmentId {
+    pub fn cloneAttachment(self: *Page, other: *const Page, id: AttachmentId) CloneFromError!AttachmentId {
+        // The same page would share the hyperlink's strings.
         assert(other != self);
         const src = other.attachments.get(other.memory, id);
-        return try self.addAttachment(src.grapheme(other.memory));
+
+        // The attachment takes its own reference to the hyperlink.
+        const link = if (src.hyperlink == 0) 0 else try self.cloneHyperlink(other, src.hyperlink);
+        defer if (link != 0) self.hyperlink_set.release(self.memory, link);
+        return try self.addAttachment(src.grapheme(other.memory), link);
+    }
+
+    /// Add the hyperlink with ID `id` in `other` to this page, and take
+    /// a reference to it. Returns its ID in this page.
+    fn cloneHyperlink(self: *Page, other: *const Page, id: hyperlink.Id) HyperlinkError!hyperlink.Id {
+        // If the link already exists in our page, use it.
+        const other_link = other.hyperlink_set.get(other.memory, id);
+        if (self.hyperlink_set.lookupContext(
+            self.memory,
+            other_link.*,
+            .{ .page = self, .src_page = @constCast(other) },
+        )) |i| {
+            self.hyperlink_set.use(self.memory, i);
+            return i;
+        }
+
+        // Clone the link.
+        const dst_link = other_link.dupe(other, self) catch |e| {
+            comptime assert(@TypeOf(e) == error{OutOfMemory});
+            // The string alloc capacity needs to be increased.
+            return error.StringAllocOutOfMemory;
+        };
+
+        // Add it, preferring to use the same ID as the other page, since
+        // this *probably* speeds up full-page clones.
+        //
+        // TODO(qwerasd): verify the assumption that `addWithId` is ever
+        // actually useful, I think it may not be.
+        return self.hyperlink_set.addWithIdContext(
+            self.memory,
+            dst_link,
+            id,
+            .{ .page = self },
+        ) catch |e| {
+            dst_link.free(self);
+            return switch (e) {
+                // The hyperlink set capacity needs to be increased.
+                error.OutOfMemory => error.HyperlinkSetOutOfMemory,
+
+                // The hyperlink set needs to be rehashed.
+                error.NeedsRehash => error.HyperlinkSetNeedsRehash,
+            };
+        } orelse id;
     }
 
     /// Release `n` references to the attachment `id`. The last one deletes
-    /// it, which frees its grapheme codepoints.
+    /// it, which frees its grapheme codepoints and releases its hyperlink.
     inline fn releaseAttachment(self: *Page, id: AttachmentId, n: AttachmentId) void {
         self.attachments.releaseMultipleNow(self.memory, id, n, .{ .page = self });
     }
@@ -1878,7 +1765,6 @@ pub const Page = struct {
 
         // Other cells may share the attachment, so the cell gets a new one
         // with the codepoint appended, and releases the old one.
-        const old_id = cell.attachment_id;
         const old_cps = self.lookupGrapheme(cell) orelse &.{};
 
         // Terminal input is untrusted. In addition to bounding memory, this
@@ -1888,8 +1774,11 @@ pub const Page = struct {
         var buf: [grapheme_max_len]u21 = undefined;
         @memcpy(buf[0..old_cps.len], old_cps);
         buf[old_cps.len] = cp;
-        cell.attachment_id = self.addAttachment(buf[0 .. old_cps.len + 1]) catch return error.OutOfMemory;
-        if (old_id != 0) self.releaseAttachment(old_id, 1);
+        self.replaceAttachment(
+            cell,
+            buf[0 .. old_cps.len + 1],
+            self.lookupHyperlink(cell) orelse 0,
+        ) catch return error.OutOfMemory;
 
         cell.content_tag = .codepoint_grapheme;
         row.grapheme = true;
@@ -1903,7 +1792,7 @@ pub const Page = struct {
         return self.attachments.get(self.memory, cell.attachment_id).grapheme(self.memory);
     }
 
-    /// Clear the graphemes for a given cell.
+    /// Clear the graphemes for a given cell. A hyperlink on the cell stays.
     ///
     /// In order to update the grapheme flag on the row, call
     /// `updateRowGraphemeFlag` after you finish clearing any
@@ -1912,9 +1801,15 @@ pub const Page = struct {
         defer self.assertIntegrity();
         if (build_options.slow_runtime_safety) assert(cell.hasGrapheme());
 
-        self.releaseAttachment(cell.attachment_id, 1);
-        cell.attachment_id = 0;
         cell.content_tag = .codepoint;
+        const link = self.lookupHyperlink(cell) orelse 0;
+        self.replaceAttachment(cell, &.{}, link) catch |err| {
+            @branchHint(.cold);
+            log.warn("dropping hyperlink of a cell losing its grapheme err={}", .{err});
+            self.releaseAttachment(cell.attachment_id, 1);
+            cell.attachment_id = 0;
+            cell.hyperlink = false;
+        };
     }
 
     /// Checks if the row contains any graphemes and sets
@@ -1928,9 +1823,15 @@ pub const Page = struct {
     }
 
     /// Returns the number of unique graphemes in the page. Cells with
-    /// equal graphemes share their data, so this counts it once.
-    pub inline fn graphemeCount(self: *const Page) usize {
-        return self.attachments.count();
+    /// equal graphemes and hyperlinks share their data, so this counts
+    /// it once. This scans the attachment set.
+    pub fn graphemeCount(self: *const Page) usize {
+        var n: usize = 0;
+        var it = self.attachments.iterator(self.memory);
+        while (it.next()) |entry| {
+            if (entry.value_ptr.grapheme_len > 0) n += 1;
+        }
+        return n;
     }
 
     /// Returns the number of unique graphemes the page can hold if each
@@ -1977,10 +1878,6 @@ pub const Page = struct {
         /// hyperlink set can hold.
         hyperlink_set: Amount,
 
-        /// Cells with a hyperlink, out of the number of cells the
-        /// hyperlink map can hold.
-        hyperlink_map: Amount,
-
         /// An amount in use and the amount available, in the same unit.
         pub const Amount = struct {
             used: usize,
@@ -2021,10 +1918,6 @@ pub const Page = struct {
                 .used = self.hyperlink_set.count(),
                 .capacity = self.hyperlink_set.layout.cap,
             },
-            .hyperlink_map = .{
-                .used = self.hyperlinkCount(),
-                .capacity = self.hyperlinkCapacity(),
-            },
         };
     }
 
@@ -2042,8 +1935,6 @@ pub const Page = struct {
         attachments_layout: AttachmentSet.Layout,
         string_alloc_start: usize,
         string_alloc_layout: StringAlloc.Layout,
-        hyperlink_map_start: usize,
-        hyperlink_map_layout: hyperlink.Map.Layout,
         hyperlink_set_start: usize,
         hyperlink_set_layout: hyperlink.Set.Layout,
         capacity: Capacity,
@@ -2092,8 +1983,6 @@ pub const Page = struct {
             .attachments_layout = meta.attachments_layout,
             .string_alloc_start = meta_start + meta.string_alloc_start,
             .string_alloc_layout = meta.string_alloc_layout,
-            .hyperlink_map_start = meta_start + meta.hyperlink_map_start,
-            .hyperlink_map_layout = meta.hyperlink_map_layout,
             .hyperlink_set_start = meta_start + meta.hyperlink_set_start,
             .hyperlink_set_layout = meta.hyperlink_set_layout,
             .capacity = cap,
@@ -2115,8 +2004,6 @@ pub const Page = struct {
         string_alloc_layout: StringAlloc.Layout,
         hyperlink_set_start: usize,
         hyperlink_set_layout: hyperlink.Set.Layout,
-        hyperlink_map_start: usize,
-        hyperlink_map_layout: hyperlink.Map.Layout,
 
         /// The alignment of the block's start: the largest alignment any
         /// member requires, so that the member offsets above don't depend
@@ -2127,23 +2014,29 @@ pub const Page = struct {
             AttachmentSet.base_align.toByteUnits(),
             StringAlloc.base_align.toByteUnits(),
             hyperlink.Set.base_align.toByteUnits(),
-            hyperlink.Map.base_align.toByteUnits(),
         );
 
         /// The attachment set holds an attachment for each chunk of
-        /// `grapheme_alloc`, since each attachment owns at least one. It
-        /// reuses dead IDs only while fewer than 90% of them are live, and
-        /// changing an attachment adds the new one before it releases the
-        /// old one, so it gets room for some more.
+        /// `grapheme_alloc` and each hyperlink in `hyperlink_set`. Each
+        /// attachment with a grapheme owns at least one chunk, and each
+        /// without one has a different hyperlink. The set reuses dead IDs
+        /// only while fewer than 90% of them are live, and changing an
+        /// attachment adds the new one before it releases the old one, so
+        /// it gets room for some more.
         fn attachmentsLayout(cap: Capacity) AttachmentSet.Layout {
             const chunks = graphemeAllocLayout(cap).bitmap_count *
                 GraphemeAlloc.bitmap_bit_size;
-            if (chunks == 0) return .init(0);
-            return .init(AttachmentSet.capacityForCount(chunks + chunks / 9 + 2));
+            const n = chunks + hyperlinkSetLayout(cap).cap;
+            if (n == 0) return .init(0);
+            return .init(AttachmentSet.capacityForCount(n + n / 9 + 2));
         }
 
         fn graphemeAllocLayout(cap: Capacity) GraphemeAlloc.Layout {
             return GraphemeAlloc.layout(@min(cap.grapheme_bytes, grapheme_bytes_max));
+        }
+
+        fn hyperlinkSetLayout(cap: Capacity) hyperlink.Set.Layout {
+            return .init(@divFloor(cap.hyperlink_bytes, @sizeOf(hyperlink.Set.Item)));
         }
 
         /// Compute the layout of the block for the given capacity.
@@ -2164,22 +2057,12 @@ pub const Page = struct {
             const string_start = alignForward(usize, attachments_end, StringAlloc.base_align.toByteUnits());
             const string_end = string_start + string_layout.total_size;
 
-            // The set and the map are sized independently: the set
-            // from the number of unique hyperlinks, the map from the
-            // number of cells that have one. The map layout adds its
-            // load-factor headroom and rounds up to a power of two, so
-            // it always holds at least `hyperlink_cells` entries.
-            const hyperlink_count = @divFloor(cap.hyperlink_bytes, @sizeOf(hyperlink.Set.Item));
-            const hyperlink_set_layout: hyperlink.Set.Layout = .init(@intCast(hyperlink_count));
+            const hyperlink_set_layout = hyperlinkSetLayout(cap);
             const hyperlink_set_start = alignForward(usize, string_end, hyperlink.Set.base_align.toByteUnits());
             const hyperlink_set_end = hyperlink_set_start + hyperlink_set_layout.total_size;
 
-            const hyperlink_map_layout = hyperlink.Map.layout(cap.hyperlink_cells);
-            const hyperlink_map_start = alignForward(usize, hyperlink_set_end, hyperlink.Map.base_align.toByteUnits());
-            const hyperlink_map_end = hyperlink_map_start + hyperlink_map_layout.total_size;
-
             return .{
-                .total_size = hyperlink_map_end,
+                .total_size = hyperlink_set_end,
                 .styles_start = styles_start,
                 .styles_layout = styles_layout,
                 .grapheme_alloc_start = grapheme_alloc_start,
@@ -2190,8 +2073,6 @@ pub const Page = struct {
                 .string_alloc_layout = string_layout,
                 .hyperlink_set_start = hyperlink_set_start,
                 .hyperlink_set_layout = hyperlink_set_layout,
-                .hyperlink_map_start = hyperlink_map_start,
-                .hyperlink_map_layout = hyperlink_map_layout,
             };
         }
     };
@@ -2238,11 +2119,6 @@ pub const Capacity = struct {
     /// use string data as well as a small amount of lookup metadata.
     /// This number is a rough approximation.
     hyperlink_bytes: size.HyperlinkCountInt = hyperlink_bytes_default,
-
-    /// Number of cells with a hyperlink that the hyperlink map can hold.
-    /// This is independent of `hyperlink_bytes`: a page can have a few
-    /// unique hyperlinks on many cells or many hyperlinks on a few.
-    hyperlink_cells: size.HyperlinkCountInt = hyperlink_cells_default,
 
     /// Number of bytes to allocate for grapheme data, up to a limit
     /// (see `grapheme_bytes_max`).
@@ -2627,9 +2503,9 @@ pub const Cell = packed struct(u64) {
     /// Whether this was written with the protection flag set.
     protected: bool = false,
 
-    /// Whether this cell is a hyperlink. If this is true then you must
-    /// look up the hyperlink ID in the page hyperlink_map and the ID in
-    /// the hyperlink_set to get the actual hyperlink data.
+    /// Whether this cell is a hyperlink. If this is true then the cell's
+    /// attachment has the hyperlink ID in the page's hyperlink_set (see
+    /// `Page.lookupHyperlink`).
     hyperlink: bool = false,
 
     /// The semantic type of the content of this cell. This is used
@@ -2639,8 +2515,9 @@ pub const Cell = packed struct(u64) {
 
     /// The cell's attachment in the page's attachment set, or zero if it
     /// has none. A cell has one exactly when its content tag is
-    /// `codepoint_grapheme`. Like the style ID, copying a cell within a
-    /// page copies a reference, so the copy must `use` it.
+    /// `codepoint_grapheme` or its hyperlink flag is set. Like the style
+    /// ID, copying a cell within a page copies a reference, so the copy
+    /// must `use` it.
     attachment_id: AttachmentId = 0,
 
     pub const ContentTag = enum(u2) {
@@ -3584,7 +3461,6 @@ test "Page usage" {
     try testing.expectEqual(page.grapheme_alloc.capacityBytes(), empty.grapheme_bytes.capacity);
     try testing.expectEqual(0, empty.string_bytes.used);
     try testing.expectEqual(0, empty.hyperlink_set.used);
-    try testing.expectEqual(0, empty.hyperlink_map.used);
 
     // One style.
     _ = try page.styles.add(page.memory, .{ .flags = .{ .bold = true } });
@@ -3602,31 +3478,25 @@ test "Page usage" {
             .content = .{ .codepoint = .{ .data = 'X' } },
         };
         rac.row.markWritten(1);
-        page.hyperlink_set.use(page.memory, id);
         try page.setHyperlink(rac.row, rac.cell, id);
     }
     const linked = page.usage();
     try testing.expect(linked.string_bytes.used > 0);
     try testing.expectEqual(1, linked.hyperlink_set.used);
     try testing.expectEqual(page.hyperlink_set.layout.cap, linked.hyperlink_set.capacity);
-    try testing.expectEqual(1, linked.hyperlink_map.used);
-    try testing.expectEqual(page.hyperlinkCapacity(), linked.hyperlink_map.capacity);
 
-    // The same link on half the map's capacity fills the map and not
-    // the set: the two tables are measured independently.
-    const half_map = page.hyperlinkCapacity() / 2;
-    for (1..half_map) |i| {
-        const rac = page.getRowAndCell(i % page.size.cols, i / page.size.cols);
+    // The same link on many cells uses no more memory.
+    for (1..page.size.cols) |x| {
+        const rac = page.getRowAndCell(x, 0);
         rac.cell.* = .{
             .content_tag = .codepoint,
             .content = .{ .codepoint = .{ .data = 'X' } },
         };
-        rac.row.markWritten(i % page.size.cols + 1);
-        page.hyperlink_set.use(page.memory, id);
+        rac.row.markWritten(x + 1);
         try page.setHyperlink(rac.row, rac.cell, id);
     }
     const spread = page.usage();
-    try testing.expectEqual(half_map, spread.hyperlink_map.used);
+    try testing.expectEqual(linked.string_bytes.used, spread.string_bytes.used);
     try testing.expectEqual(1, spread.hyperlink_set.used);
 }
 
@@ -4103,16 +3973,12 @@ test "Page cloneFrom partial" {
     }
 }
 
-test "Page cloneFrom hyperlinks exact capacity" {
+test "Page cloneFrom hyperlink on every cell" {
     var page = try Page.init(.{
         .cols = 50,
         .rows = 50,
     });
     defer page.deinit();
-
-    // Ensure our page can accommodate the capacity.
-    const hyperlink_cap = page.hyperlinkCapacity();
-    try testing.expect(hyperlink_cap <= page.size.cols * page.size.rows);
 
     // Create a hyperlink.
     const hyperlink_id = try page.insertHyperlink(.{
@@ -4120,9 +3986,9 @@ test "Page cloneFrom hyperlinks exact capacity" {
         .uri = "https://example.com",
     });
 
-    // Fill the exact cap with cells.
-    fill: for (0..page.size.cols) |x| {
-        for (0..page.size.rows) |y| {
+    // Every cell has the link. They share one attachment.
+    for (0..page.size.rows) |y| {
+        for (0..page.size.cols) |x| {
             const rac = page.getRowAndCell(x, y);
             rac.cell.* = .{
                 .content_tag = .codepoint,
@@ -4130,22 +3996,26 @@ test "Page cloneFrom hyperlinks exact capacity" {
             };
             rac.row.markWritten(x + 1);
             try page.setHyperlink(rac.row, rac.cell, hyperlink_id);
-            page.hyperlink_set.use(page.memory, hyperlink_id);
-
-            if (page.hyperlinkCount() == hyperlink_cap) {
-                break :fill;
-            }
         }
     }
-    try testing.expectEqual(page.hyperlinkCount(), page.hyperlinkCapacity());
+    try testing.expectEqual(1, page.attachments.count());
 
     // Clone the full page
     var page2 = try Page.init(page.capacity);
     defer page2.deinit();
     try page2.cloneFrom(&page, 0, page.size.rows);
 
-    // We should have the same number of hyperlinks
-    try testing.expectEqual(page2.hyperlinkCount(), page.hyperlinkCount());
+    // Every cell has the link, still in one attachment.
+    try testing.expectEqual(1, page2.attachments.count());
+    for (0..page2.size.rows) |y| {
+        for (0..page2.size.cols) |x| {
+            const id = page2.lookupHyperlink(page2.getRowAndCell(x, y).cell).?;
+            try testing.expectEqualStrings(
+                "https://example.com",
+                page2.hyperlink_set.get(page2.memory, id).uri.slice(page2.memory),
+            );
+        }
+    }
 }
 
 test "Page insertHyperlink reclaims dead IDs once IDs run out" {
@@ -4171,6 +4041,7 @@ test "Page insertHyperlink reclaims dead IDs once IDs run out" {
         const rac = page.getRowAndCell(x, 0);
         rac.row.markWritten(x + 1);
         try page.setHyperlink(rac.row, rac.cell, ids[x]);
+        page.hyperlink_set.release(page.memory, ids[x]);
     }
     try testing.expectEqual(n + 1, page.hyperlink_set.next_id);
     const link_bytes = page.string_alloc.usedBytes(page.memory) / n;
@@ -4193,6 +4064,7 @@ test "Page insertHyperlink reclaims dead IDs once IDs run out" {
         const rac = page.getRowAndCell(x, 0);
         rac.row.markWritten(x + 1);
         try page.setHyperlink(rac.row, rac.cell, id);
+        page.hyperlink_set.release(page.memory, id);
         try testing.expectEqualStrings(
             uri,
             page.hyperlink_set.get(page.memory, id).uri.slice(page.memory),
@@ -4541,7 +4413,8 @@ test "Page cloneRowFrom partial hyperlink in same page copy" {
             try page.setHyperlink(rac.row, rac.cell, hyperlink_id);
         }
     }
-    try testing.expectEqual(@as(usize, 1), page.hyperlinkCount());
+    const attachment_id = page.getRowAndCell(7, 0).cell.attachment_id;
+    try testing.expectEqual(1, page.attachments.refCount(page.memory, attachment_id));
 
     // Clone into the same page
     try page.clonePartialRowFrom(
@@ -4566,7 +4439,7 @@ test "Page cloneRowFrom partial hyperlink in same page copy" {
             try testing.expect(rac.cell.hyperlink);
         }
     }
-    try testing.expectEqual(@as(usize, 2), page.hyperlinkCount());
+    try testing.expectEqual(2, page.attachments.refCount(page.memory, attachment_id));
 }
 
 test "Page cloneRowFrom partial hyperlink in same page omit" {
@@ -4598,7 +4471,8 @@ test "Page cloneRowFrom partial hyperlink in same page omit" {
             try page.setHyperlink(rac.row, rac.cell, hyperlink_id);
         }
     }
-    try testing.expectEqual(@as(usize, 1), page.hyperlinkCount());
+    const attachment_id = page.getRowAndCell(7, 0).cell.attachment_id;
+    try testing.expectEqual(1, page.attachments.refCount(page.memory, attachment_id));
 
     // Clone into the same page
     try page.clonePartialRowFrom(
@@ -4623,7 +4497,7 @@ test "Page cloneRowFrom partial hyperlink in same page omit" {
             try testing.expect(!rac.cell.hyperlink);
         }
     }
-    try testing.expectEqual(@as(usize, 1), page.hyperlinkCount());
+    try testing.expectEqual(1, page.attachments.refCount(page.memory, attachment_id));
 }
 
 test "Page moveCells text-only" {
@@ -5660,7 +5534,6 @@ test "Page exactRowCapacity hyperlinks" {
         const rac = page.getRowAndCell(1, 0);
 
         // Use the same hyperlink ID for another cell
-        page.hyperlink_set.use(page.memory, id1);
         rac.row.markWritten(2);
         try page.setHyperlink(rac.row, rac.cell, id1);
     }
@@ -5776,9 +5649,9 @@ test "Page exactRowCapacity single hyperlink clone" {
     try testing.expect(cloned_cell.hyperlink);
 }
 
-test "Page exactRowCapacity hyperlink map capacity for many cells" {
-    // A single hyperlink spanning many cells requires hyperlink_map capacity
-    // based on cell count, not unique hyperlink count.
+test "Page exactRowCapacity one hyperlink on many cells" {
+    // A single hyperlink spanning many cells needs room for one
+    // hyperlink, which its cells share.
     const cols = 50;
     var page = try Page.init(.{
         .cols = cols,
@@ -5805,15 +5678,11 @@ test "Page exactRowCapacity hyperlink map capacity for many cells" {
     // Apply same hyperlink to remaining cells in row 0
     for (1..cols) |x| {
         const rac = page.getRowAndCell(@intCast(x), 0);
-        page.hyperlink_set.use(page.memory, id);
         rac.row.markWritten(x + 1);
         try page.setHyperlink(rac.row, rac.cell, id);
     }
 
-    // exactRowCapacity must account for 50 hyperlink cells in the map
-    // and only 1 unique hyperlink in the set.
     const cap = page.exactRowCapacity(0, 1);
-    try testing.expectEqual(cols, cap.hyperlink_cells);
     try testing.expectEqual(
         hyperlink.Set.capacityForCount(1) * @sizeOf(hyperlink.Set.Item),
         cap.hyperlink_bytes,
@@ -5826,7 +5695,6 @@ test "Page exactRowCapacity hyperlink map capacity for many cells" {
     const src_row = &page.rows.ptr(page.memory)[0];
     const dst_row = &cloned.rows.ptr(cloned.memory)[0];
 
-    // This must not fail with HyperlinkMapOutOfMemory
     try cloned.cloneRowFrom(&page, dst_row, src_row);
 
     // Verify all hyperlinks were cloned correctly
@@ -5836,68 +5704,73 @@ test "Page exactRowCapacity hyperlink map capacity for many cells" {
     }
 }
 
-test "Page layout avoids double rounding hyperlink map capacity" {
-    const layout = Page.layout(.{
-        .cols = 1,
+test "Page attachment set has room for a hyperlink per cell" {
+    // Without grapheme memory, the attachment set is sized from the
+    // hyperlink set, so each link can be on its own cells.
+    var page = try Page.init(.{
+        .cols = 40,
         .rows = 1,
-        .hyperlink_cells = 48,
+        .grapheme_bytes = 0,
+        .hyperlink_bytes = 32 * @sizeOf(hyperlink.Set.Item),
+        .string_bytes = 2048,
     });
+    defer page.deinit();
 
-    // 48 usable map entries scaled for the 80% load factor need 60 raw
-    // slots, which rounds once to 64. Rounding the request before
-    // applying the load factor would allocate 128 slots.
-    try std.testing.expectEqual(
-        @as(u32, 64),
-        layout.hyperlink_map_layout.capacity,
-    );
+    const n = page.hyperlink_set.layout.cap - 1;
+    try testing.expect(n <= page.size.cols);
+    var uri_buf: [32]u8 = undefined;
+    for (0..n) |x| {
+        const uri = try std.mem.print(&uri_buf, "https://example.com/{d}", .{x});
+        const id = try page.insertHyperlink(.{ .id = .{ .implicit = @intCast(x) }, .uri = uri });
+        const rac = page.getRowAndCell(x, 0);
+        rac.cell.* = .init('A');
+        rac.row.markWritten(x + 1);
+        try page.setHyperlink(rac.row, rac.cell, id);
+        page.hyperlink_set.release(page.memory, id);
+    }
+    try testing.expectEqual(n, page.attachments.count());
 }
 
-test "Page layout sizes hyperlink map and set independently" {
-    // Many linked cells with few unique links: a large map, a small set.
-    {
-        var page = try Page.init(.{
-            .cols = 10,
-            .rows = 10,
-            .hyperlink_bytes = 2 * @sizeOf(hyperlink.Set.Item),
-            .hyperlink_cells = 4000,
-        });
-        defer page.deinit();
-        try testing.expect(page.hyperlinkCapacity() >= 4000);
-        try testing.expect(page.hyperlink_set.layout.cap <= 2);
-        const layout = Page.layout(page.capacity);
-        try testing.expect(
-            layout.hyperlink_set_layout.total_size <
-                layout.hyperlink_map_layout.total_size,
-        );
-    }
+test "Page grapheme and hyperlink on one cell" {
+    var page = try Page.init(.{ .cols = 10, .rows = 1 });
+    defer page.deinit();
 
-    // Many unique links on few cells: a large set, a small map.
-    {
-        var page = try Page.init(.{
-            .cols = 10,
-            .rows = 10,
-            .hyperlink_bytes = 512 * @sizeOf(hyperlink.Set.Item),
-            .hyperlink_cells = 8,
-        });
-        defer page.deinit();
-        try testing.expect(page.hyperlink_set.layout.cap >= 400);
-        try testing.expect(page.hyperlinkCapacity() >= 8);
-        try testing.expect(page.hyperlinkCapacity() < 64);
-    }
+    const link = try page.insertHyperlink(.{
+        .id = .{ .implicit = 0 },
+        .uri = "https://example.com",
+    });
 
-    // The default capacity holds the same map as before the split: 64
-    // entries request 80 raw slots, which round to 128.
-    {
-        const layout = Page.layout(.{ .cols = 1, .rows = 1 });
-        try testing.expectEqual(@as(u32, 128), layout.hyperlink_map_layout.capacity);
+    // Two linked cells share an attachment.
+    const row = page.getRow(0);
+    const cells = page.getCells(row);
+    row.markWritten(2);
+    for (cells[0..2]) |*cell| {
+        cell.* = .init('e');
+        try page.setHyperlink(row, cell, link);
     }
+    page.hyperlink_set.release(page.memory, link);
+    try testing.expectEqual(cells[0].attachment_id, cells[1].attachment_id);
+    try testing.expectEqual(1, page.hyperlink_set.refCount(page.memory, link));
 
-    // A zero map with a non-zero set and the reverse both lay out.
-    {
-        const no_map = Page.layout(.{ .cols = 1, .rows = 1, .hyperlink_cells = 0 });
-        try testing.expectEqual(@as(u32, 0), no_map.hyperlink_map_layout.capacity);
-        try testing.expect(no_map.hyperlink_set_layout.total_size > 0);
-        const no_set = Page.layout(.{ .cols = 1, .rows = 1, .hyperlink_bytes = 0 });
-        try testing.expectEqual(@as(u32, 128), no_set.hyperlink_map_layout.capacity);
-    }
+    // A grapheme on one gives it its own attachment, which keeps the link.
+    try page.appendGrapheme(row, &cells[0], 0x0301);
+    try testing.expect(cells[0].attachment_id != cells[1].attachment_id);
+    try testing.expectEqual(link, page.lookupHyperlink(&cells[0]).?);
+    try testing.expectEqualSlices(u21, &.{0x0301}, page.lookupGrapheme(&cells[0]).?);
+    try testing.expectEqual(null, page.lookupGrapheme(&cells[1]));
+    try testing.expectEqual(2, page.hyperlink_set.refCount(page.memory, link));
+
+    // Clearing the grapheme shares the plain link's attachment again.
+    page.clearGrapheme(&cells[0]);
+    try testing.expectEqual(cells[1].attachment_id, cells[0].attachment_id);
+    try testing.expectEqual(0, page.grapheme_alloc.usedBytes(page.memory));
+    try testing.expectEqual(1, page.hyperlink_set.refCount(page.memory, link));
+
+    // Clearing the cells frees everything.
+    page.clearCells(row, 0, 2, .{});
+    try testing.expectEqual(0, page.attachments.count());
+    try testing.expectEqual(0, page.grapheme_alloc.usedBytes(page.memory));
+    try testing.expectEqual(0, page.hyperlink_set.refCount(page.memory, link));
+    try testing.expect(!row.grapheme);
+    try testing.expect(!row.hyperlink);
 }

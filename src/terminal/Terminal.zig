@@ -1139,10 +1139,6 @@ fn printSliceFill(
                 // otherwise fall back to print() for the cleanup.
                 if (!SimpleMask.eqlScalar(cells[0], check_expected)) break;
 
-                // print() links the spacer head too. If the hyperlink
-                // map is full, print() grows the page for it.
-                if (linked and page.hyperlinkCellsFree() == 0) break;
-
                 var spacer = template;
                 if (right_limit == self.cols) {
                     cursor.page_row.wrap = true;
@@ -1160,17 +1156,7 @@ fn printSliceFill(
         }
 
         // Number of codepoints and cells we're writing to this row.
-        var count = @min(avail / cells_per_cp, run_len - printed);
-        if (comptime linked) {
-            // Every cell we write gets an entry in the page's hyperlink
-            // map, which has a fixed capacity: write only what fits.
-            // When nothing fits, return and let print() write the next
-            // codepoint, which grows the page for its link
-            // (Screen.cursorSetHyperlink). Growing here would replace
-            // the page under the pointers we hold.
-            count = @min(count, page.hyperlinkCellsFree() / cells_per_cp);
-            if (count == 0) break;
-        }
+        const count = @min(avail / cells_per_cp, run_len - printed);
         assert(count > 0);
         const cell_count = count * cells_per_cp;
 
@@ -1386,7 +1372,7 @@ fn printSliceFill(
             if (style_id != style.default_id) cursor.page_row.styled = true;
 
             // Every cell written has the hyperlink flag from the
-            // template; add their map entries and references.
+            // template; give them the link's attachment.
             if (comptime linked) {
                 page.setHyperlinkRun(cursor.page_row, cells[0..k], link_id);
             }
@@ -1506,12 +1492,6 @@ fn printSliceMixed(
         const page = cursor.page_pin.node.pageAssumeResident();
         const styled = style_id != style.default_id;
 
-        // Every cell we write to this row (at most all of it, including
-        // a spacer head at the edge) gets an entry in the page's
-        // hyperlink map, which has a fixed capacity. If the row might
-        // not fit, return: printSliceFill writes what fits and then
-        // print() grows the page (see printSliceFill).
-        if (linked and page.hyperlinkCellsFree() < state.avail) break;
         var stop = state.fill(grapheme_cluster, styled);
         while (stop == .restyle) {
             // The next codepoint's cells differ from simple cells by
@@ -2055,10 +2035,12 @@ pub fn print(self: *Terminal, c: u21) !void {
                     // Write our spacer, since prev.cell is now wide
                     self.screens.active.cursorRight(1);
 
-                    // Writing the spacer can grow the page to make room for
-                    // the cursor hyperlink. Growing replaces the page, which
-                    // invalidates `prev.cell`. Record the page identity first
-                    // so the common case where nothing grows stays free.
+                    // Writing the spacer can grow the page if linking it
+                    // fails (see Screen.cursorSetHyperlink), which only
+                    // crafted hash collisions cause. Growing replaces the
+                    // page, which invalidates `prev.cell`. Record the page
+                    // identity first so the common case where nothing grows
+                    // stays free.
                     //
                     // A pointer comparison alone isn't enough: pages are
                     // pooled, so a replacement can reuse the same address.
@@ -2376,7 +2358,8 @@ fn writeCell(
         }
     }
 
-    // If the prior value had graphemes, clear those
+    // If the prior value had graphemes, clear those. A hyperlink stays
+    // until we know the new one below: if it's the same, the cell keeps it.
     if (cell.hasGrapheme()) {
         const page = self.screens.active.cursor.page_pin.node.page();
         page.clearGrapheme(cell);
@@ -2398,14 +2381,18 @@ fn writeCell(
 
     // Keep track if we had a hyperlink so we can unset it.
     const had_hyperlink = cell.hyperlink;
+    const attachment_id = cell.attachment_id;
 
-    // Write
+    // Write. The cell keeps its hyperlink, the only thing its
+    // attachment can still have, until we set or clear it below.
     cell.* = .{
         .content_tag = .codepoint,
         .content = .{ .codepoint = .{ .data = c } },
         .style_id = self.screens.active.cursor.style_id,
         .wide = wide,
         .protected = self.screens.active.cursor.protected,
+        .hyperlink = had_hyperlink,
+        .attachment_id = attachment_id,
         .semantic_content = self.screens.active.cursor.semantic_content,
     };
 
@@ -2429,7 +2416,7 @@ fn writeCell(
     }
 
     // We check for an active hyperlink first because setHyperlink
-    // handles clearing the old hyperlink and an optimization if we're
+    // handles replacing the old hyperlink and does nothing if we're
     // overwriting the same hyperlink.
     if (self.screens.active.cursor.hyperlink_id > 0) {
         self.screens.active.cursorSetHyperlink() catch |err| {
@@ -2438,8 +2425,12 @@ fn writeCell(
 
             // A partially successful grow can replace the page even when the
             // call fails, so `cell` may be stale here. The cursor pointers are
-            // always reloaded, so read the cell through the cursor.
-            assert(!self.screens.active.cursor.page_cell.hyperlink);
+            // always reloaded, so read the cell through the cursor. It may
+            // still have its old hyperlink.
+            const cursor = &self.screens.active.cursor;
+            const page = cursor.page_pin.node.page();
+            page.clearHyperlink(cursor.page_cell);
+            page.updateRowHyperlinkFlag(cursor.page_row);
         };
     } else if (had_hyperlink) {
         // If the previous cell had a hyperlink then we need to clear it.
@@ -5263,12 +5254,13 @@ test "Terminal: linefeed on single row screen prunes cursor page" {
     defer t.deinit(alloc);
     t.setScrollbackMaxLines(0);
 
-    // Reflowing wrapped hyperlinked text wider produces a page with more
-    // rows than the line limit allows in scrollback, so the whole page is
-    // pruned once it's full and scrolls into history.
+    // A long URI grows the page, and reflowing it wider produces a page
+    // with more rows than the line limit allows in scrollback, so the
+    // whole page is pruned once it's full and scrolls into history.
     const s = t.screens.active;
     try t.setAttribute(.{ .bold = {} });
-    try s.startHyperlink("http://example.com", null);
+    const uri = "http://example.com/" ++ &@as([4096]u8, @splat('a'));
+    try s.startHyperlink(uri, null);
     for (0..103) |_| try t.print('a');
     try t.resize(alloc, .{ .cols = 80, .rows = 1 });
 
@@ -5293,7 +5285,7 @@ test "Terminal: linefeed on single row screen prunes cursor page" {
     try testing.expect(page.styles.get(page.memory, cell.style_id).flags.bold);
     try testing.expect(cell.hyperlink);
     const link = page.hyperlink_set.get(page.memory, page.lookupHyperlink(cell).?);
-    try testing.expectEqualStrings("http://example.com", link.uri.slice(page.memory));
+    try testing.expectEqualStrings(uri, link.uri.slice(page.memory));
 }
 
 test "Terminal setScrollback only affects primary screen" {
@@ -7444,30 +7436,19 @@ test "Terminal: VS16 to make wide character on next line with hyperlink" {
     }
 }
 
-test "Terminal: VS16 widening when the spacer tail grows the page" {
-    // Regression test for a stale cell pointer in print's grapheme `.wide`
-    // path: writing the spacer tail can grow the page to fit the hyperlink,
-    // which replaces the page and invalidates the pointer to the wide cell.
+test "Terminal: VS16 widening a linked cell" {
+    // print's grapheme `.wide` path on a linked cell: the wide cell keeps
+    // its link with its grapheme, and the spacer tail gets the link.
     var t = try init(testing.io, testing.allocator, .{ .rows = 10, .cols = 20 });
     defer t.deinit(testing.allocator);
 
     t.modes.set(.grapheme_cluster, true);
     try t.screens.active.startHyperlink("http://example.com", null);
-
-    // Fill the page hyperlink map until a single slot is left. The '#' below
-    // takes that slot so the spacer tail is what forces the page to grow.
-    while (true) {
-        const page = t.screens.active.cursor.page_pin.node.page();
-        const map = page.hyperlink_map.map(page.memory);
-        if (map.maxLoad() - map.count() == 1) break;
-        try t.print('x');
-    }
+    try t.print('x');
 
     const x = t.screens.active.cursor.x;
     const y = t.screens.active.cursor.y;
     try t.print('#');
-
-    // Without the fix this crashed appending to a freed page.
     try t.print(0xFE0F);
 
     {
@@ -7485,6 +7466,7 @@ test "Terminal: VS16 widening when the spacer tail grows the page" {
             &.{0xFE0F},
             list_cell.node.page().lookupGrapheme(cell).?,
         );
+        try testing.expect(list_cell.node.page().lookupHyperlink(cell) != null);
     }
     {
         const list_cell = t.screens.active.pages.getCell(.{ .active = .{
@@ -7492,6 +7474,7 @@ test "Terminal: VS16 widening when the spacer tail grows the page" {
             .y = y,
         } }).?;
         try testing.expectEqual(Cell.Wide.spacer_tail, list_cell.cell.wide);
+        try testing.expect(list_cell.node.page().lookupHyperlink(list_cell.cell) != null);
     }
 }
 
@@ -16512,7 +16495,7 @@ fn testPrintSliceDifferential(
             }
         }
 
-        // Hyperlinks (map entries, reference counts, row flags) must
+        // Hyperlinks (attachments, reference counts, row flags) must
         // match too, in scrollback as well.
         testPrintSliceExpectSameLinks(&t1, &t2) catch |err| {
             std.debug.print("last print cps: {any}\n", .{cps_buf[0..last_n]});
@@ -16541,7 +16524,7 @@ fn testPrintSliceDifferential(
         }
     }
 
-    // Page integrity (styles refcounts, grapheme maps, etc.) must hold.
+    // Page integrity (style and attachment refcounts, etc.) must hold.
     try t1.screens.active.cursor.page_pin.node.page().verifyIntegrity(alloc);
     try t2.screens.active.cursor.page_pin.node.page().verifyIntegrity(alloc);
 }
@@ -16598,7 +16581,7 @@ fn testPrintSliceExpectSameLinks(t1: *Terminal, t2: *Terminal) !void {
         const n2 = it2.?;
         try n1.page().verifyIntegrity(testing.allocator);
         try n2.page().verifyIntegrity(testing.allocator);
-        try testing.expectEqual(n1.page().hyperlinkCapacity(), n2.page().hyperlinkCapacity());
+        try testing.expectEqual(n1.page().attachments.count(), n2.page().attachments.count());
     }
     try testing.expect(it2 == null);
 }
@@ -16641,11 +16624,14 @@ test "Terminal: printSlice with hyperlink takes the fast path" {
     const cps = [_]u32{ 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j' };
     try testing.expectEqual(cps.len, try t.printSliceFast(true, u32, &cps, false, true));
 
-    // One map entry and one reference per cell, plus the cursor's.
+    // The cells share one attachment, which holds one reference to the
+    // link, and the cursor holds the other.
     const page = t.screens.active.cursor.page_pin.node.page();
     const id = t.screens.active.cursor.hyperlink_id;
-    try testing.expectEqual(@as(usize, 10), page.hyperlinkCount());
-    try testing.expectEqual(11, page.hyperlink_set.refCount(page.memory, id));
+    const attachment_id = page.getRowAndCell(0, 0).cell.attachment_id;
+    try testing.expectEqual(1, page.attachments.count());
+    try testing.expectEqual(10, page.attachments.refCount(page.memory, attachment_id));
+    try testing.expectEqual(2, page.hyperlink_set.refCount(page.memory, id));
     try page.verifyIntegrity(alloc);
 }
 
@@ -16668,36 +16654,6 @@ test "Terminal: printSlice with hyperlink matches print" {
             // column, so the spacer head is linked too.
             try testPrintSliceLinked(.{ .cols = 7, .rows = 3 }, setup, cps);
             try testPrintSliceLinked(.{ .cols = 80, .rows = 3 }, setup, cps);
-        }
-    }
-}
-
-test "Terminal: printSlice with hyperlink map full mid-run" {
-    // The run doesn't fit in what's left of the hyperlink map: the fast
-    // path writes what fits, print() grows the page, and the rest is
-    // linked on the grown page with no lost link and no double count.
-    const Setup = struct {
-        var free: usize = 0;
-        fn fill(t: *Terminal) !void {
-            // Fill the map with another link until `free` entries are left.
-            try t.screens.active.startHyperlink("http://example.com/filler", null);
-            while (t.screens.active.cursor.page_pin.node.page().hyperlinkCellsFree() > free) {
-                try t.print('x');
-            }
-            t.setCursorPos(1, 1);
-            try t.screens.active.startHyperlink("http://example.com", null);
-        }
-    };
-    var narrow: [100]u32 = undefined;
-    for (&narrow, 0..) |*cp, i| cp.* = 'a' + @as(u32, @intCast(i % 26));
-    var wide: [50]u32 = undefined;
-    for (&wide, 0..) |*cp, i| cp.* = 0x4E00 + @as(u32, @intCast(i));
-    var mixed: [80]u32 = undefined;
-    for (&mixed, 0..) |*cp, i| cp.* = if (i % 3 == 2) ' ' else 0x4E00 + @as(u32, @intCast(i));
-    for ([_]usize{ 0, 1, 2, 3, 7 }) |free| {
-        Setup.free = free;
-        for ([_][]const u32{ &narrow, &wide, &mixed }) |cps| {
-            try testPrintSliceLinked(.{ .cols = 30, .rows = 10 }, Setup.fill, cps);
         }
     }
 }

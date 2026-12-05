@@ -2819,8 +2819,8 @@ pub fn endHyperlink(self: *Screen) void {
 
     // Release the old hyperlink state. If there are cells using the
     // hyperlink this will work because the creation creates a reference
-    // and all additional cells create a new reference. This release will
-    // just release our initial reference.
+    // and the cells' attachments hold their own. This release will just
+    // release our initial reference.
     //
     // If the ref count reaches zero the set will not delete the item
     // immediately; it is kept around in case it is used again (this is
@@ -2840,64 +2840,55 @@ pub fn cursorSetHyperlink(self: *Screen) PageList.IncreaseCapacityError!void {
     assert(self.cursor.hyperlink_id != 0);
 
     var page = self.cursor.page_pin.node.page();
-    if (page.setHyperlink(
+    page.setHyperlink(
         self.cursor.page_row,
         self.cursor.page_cell,
         self.cursor.hyperlink_id,
-    )) {
-        // Success, increase the refcount for the hyperlink.
-        page.hyperlink_set.use(page.memory, self.cursor.hyperlink_id);
-        return;
-    } else |err| switch (err) {
-        // hyperlink_map is out of space, realloc the page to be larger
-        error.HyperlinkMapOutOfMemory => {
-            // Attempt to allocate the space that would be required to
-            // insert a new copy of the cursor hyperlink uri in to the
-            // string alloc, since right now increaseCapacity always just
-            // adds an extra copy even if one already exists in the page.
-            // If this alloc fails then we know we also need to grow our
-            // string bytes.
-            //
-            // FIXME: increaseCapacity should not do this.
-            while (self.cursor.hyperlink) |link| {
-                if (page.string_alloc.alloc(
-                    u8,
-                    page.memory,
-                    link.uri.len,
-                )) |slice| {
-                    // We don't bother freeing because we're
-                    // about to free the entire page anyway.
-                    _ = slice;
-                    break;
-                } else |_| {}
+    ) catch |err| {
+        // Only a grapheme on the cell needs memory: the cell gets a copy
+        // of it to go with the link.
+        //
+        // increaseCapacity adds an extra copy of the cursor hyperlink's
+        // strings even if one already exists in the page, so make sure
+        // they fit. If this alloc fails then we know we also need to
+        // grow our string bytes.
+        //
+        // FIXME: increaseCapacity should not do this.
+        while (self.cursor.hyperlink) |link| {
+            if (page.string_alloc.alloc(
+                u8,
+                page.memory,
+                link.uri.len,
+            )) |slice| {
+                // We don't bother freeing because we're
+                // about to free the entire page anyway.
+                _ = slice;
+                break;
+            } else |_| {}
 
-                // We didn't have enough room, let's increase string bytes
-                const new_node = try self.increaseCapacity(
-                    self.cursor.page_pin.node,
-                    .string_bytes,
-                );
-                assert(new_node == self.cursor.page_pin.node);
-                page = new_node.page();
-            }
-
-            // The hyperlink map is fixed-capacity, so reaching this error
-            // means live entries fill the usable map capacity and the page
-            // must grow.
-            _ = try self.increaseCapacity(
+            // We didn't have enough room, let's increase string bytes
+            const new_node = try self.increaseCapacity(
                 self.cursor.page_pin.node,
-                .hyperlink_cells,
+                .string_bytes,
             );
+            assert(new_node == self.cursor.page_pin.node);
+            page = new_node.page();
+        }
 
-            // Retry
-            //
-            // We check that the cursor hyperlink hasn't been destroyed
-            // by the capacity adjustment first though- since despite the
-            // terrible code above, that can still apparently happen ._.
-            if (self.cursor.hyperlink_id > 0) {
-                return try self.cursorSetHyperlink();
-            }
-        },
-    }
+        _ = try self.increaseCapacity(
+            self.cursor.page_pin.node,
+            PageList.IncreaseCapacity.forCloneError(err),
+        );
+
+        // Retry
+        //
+        // We check that the cursor hyperlink hasn't been destroyed
+        // by the capacity adjustment first though- since despite the
+        // terrible code above, that can still apparently happen ._.
+        if (self.cursor.hyperlink_id > 0) {
+            return try self.cursorSetHyperlink();
+        }
+    };
 }
 
 /// Modify the semantic content type of the cursor. This should
@@ -6405,10 +6396,9 @@ test "Screen: scroll above hyperlink-dense row to fresh page" {
     try testing.expect(s.pages.pages.first != s.pages.pages.last);
 
     // All hyperlinks must have survived the scroll intact: every cell
-    // flagged as a hyperlink must resolve to a real entry in its page's
-    // hyperlink map. A half-applied scroll leaves cells whose hyperlink
-    // flag is set but that have no map entry, which aborts in
-    // clearCells later.
+    // flagged as a hyperlink must resolve to a real hyperlink in its
+    // page. A half-applied scroll leaves cells whose hyperlink flag is
+    // set but that have no attachment, which aborts in clearCells later.
     var node_: ?*PageList.List.Node = s.pages.pages.first;
     while (node_) |node| : (node_ = node.next) {
         const page: *Page = node.page();
@@ -6490,8 +6480,7 @@ test "Screen: scroll above hyperlink-dense row to existing page" {
     try s.cursorScrollAbove();
 
     // All hyperlinks must have survived the scroll intact: every cell
-    // flagged as a hyperlink must resolve to a real entry in its page's
-    // hyperlink map.
+    // flagged as a hyperlink must resolve to a real hyperlink in its page.
     var node_: ?*PageList.List.Node = s.pages.pages.first;
     while (node_) |node| : (node_ = node.next) {
         const page: *Page = node.page();
@@ -8332,8 +8321,10 @@ test "Screen: resize cursor references when node survives" {
             4,
             page.styles.refCount(page.memory, s.cursor.style_id),
         );
+        // The cells share one attachment, which holds one reference, and
+        // the cursor holds the other.
         try testing.expectEqual(
-            4,
+            2,
             page.hyperlink_set.refCount(page.memory, s.cursor.hyperlink_id),
         );
     }
@@ -8351,8 +8342,10 @@ test "Screen: resize cursor references when node survives" {
             4,
             page.styles.refCount(page.memory, s.cursor.style_id),
         );
+        // The cells share one attachment, which holds one reference, and
+        // the cursor holds the other.
         try testing.expectEqual(
-            4,
+            2,
             page.hyperlink_set.refCount(page.memory, s.cursor.hyperlink_id),
         );
     }
@@ -8382,8 +8375,10 @@ test "Screen: resize cursor references when node is replaced" {
             4,
             page.styles.refCount(page.memory, s.cursor.style_id),
         );
+        // The cells share one attachment, which holds one reference, and
+        // the cursor holds the other.
         try testing.expectEqual(
-            4,
+            2,
             page.hyperlink_set.refCount(page.memory, s.cursor.hyperlink_id),
         );
     }
@@ -8403,8 +8398,10 @@ test "Screen: resize cursor references when node is replaced" {
             4,
             page.styles.refCount(page.memory, s.cursor.style_id),
         );
+        // The cells share one attachment, which holds one reference, and
+        // the cursor holds the other.
         try testing.expectEqual(
-            4,
+            2,
             page.hyperlink_set.refCount(page.memory, s.cursor.hyperlink_id),
         );
     }
@@ -11663,27 +11660,39 @@ test "Screen: cursorSetHyperlink OOM + URI too large for string alloc" {
     const uri: [pagepkg.std_capacity.string_bytes - 8]u8 = @splat('a');
     try s.startHyperlink(&uri, null);
 
-    // Figure out how many cells should can have hyperlinks in this page,
-    // and write twice that number, to guarantee the capacity needs to be
-    // increased at some point.
-    const base_capacity = s.cursor.page_pin.node.page().hyperlinkCapacity();
-    const base_string_bytes = s.cursor.page_pin.node.capacity().string_bytes;
-    for (0..base_capacity * 2) |_| {
-        // Like `Terminal.print`, cover the cell before linking it.
-        s.cursor.page_row.markWritten(s.cursor.x + 1);
-        try s.cursorSetHyperlink();
-        if (s.cursor.x >= s.pages.cols - 1) {
-            try s.cursorDownOrScroll();
-            s.cursorHorizontalAbsolute(0);
-        } else {
-            s.cursorRight(1);
-        }
+    // Fill the grapheme memory with unique graphemes. Linking a cell
+    // with a grapheme gives it a copy of the grapheme, which then needs
+    // more grapheme memory.
+    const page = s.cursor.page_pin.node.page();
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        const rac = page.getRowAndCell(i % s.pages.cols, i / s.pages.cols);
+        rac.cell.* = .init('e');
+        rac.row.markWritten(i % s.pages.cols + 1);
+        page.setGraphemes(rac.row, rac.cell, &.{@intCast(0x0300 + i)}) catch |err| {
+            try testing.expectEqual(error.GraphemeAllocOutOfMemory, err);
+            break;
+        };
+    }
+    try testing.expect(i > 0);
+
+    // The cursor is on the first grapheme.
+    const base_capacity = s.cursor.page_pin.node.capacity();
+    try s.cursorSetHyperlink();
+
+    // The cell has both.
+    {
+        const new_page = s.cursor.page_pin.node.page();
+        const cell = s.cursor.page_cell;
+        try testing.expect(new_page.lookupHyperlink(cell) != null);
+        try testing.expectEqualSlices(u21, &.{0x0300}, new_page.lookupGrapheme(cell).?);
     }
 
     // Make sure the capacity really did increase.
-    try testing.expect(base_capacity < s.cursor.page_pin.node.page().hyperlinkCapacity());
+    const capacity = s.cursor.page_pin.node.capacity();
+    try testing.expect(base_capacity.grapheme_bytes < capacity.grapheme_bytes);
     // And that our string_bytes increased as well.
-    try testing.expect(base_string_bytes < s.cursor.page_pin.node.capacity().string_bytes);
+    try testing.expect(base_capacity.string_bytes < capacity.string_bytes);
 }
 
 test "Screen: increaseCapacity cursor style ref count preserved" {

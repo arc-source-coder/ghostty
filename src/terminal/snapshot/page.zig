@@ -540,10 +540,7 @@ pub const Header = struct {
     /// Suggested capacity for the native non-default style set.
     style_capacity: u16,
 
-    /// Suggested native hyperlink storage capacity in bytes. The native
-    /// page has two hyperlink capacities, a set size in bytes and a map
-    /// size in cells, and this one value covers both: see
-    /// `hyperlinkCapacityBytes` and `pageCapacity`.
+    /// Suggested native hyperlink set capacity in bytes.
     hyperlink_capacity_bytes: u16,
 
     /// Suggested native grapheme storage capacity in bytes.
@@ -595,46 +592,11 @@ pub const Header = struct {
             .style_count = @intCast(page.styles.count()),
             .hyperlink_count = @intCast(page.hyperlink_set.count()),
             .style_capacity = page.capacity.styles,
-            .hyperlink_capacity_bytes = hyperlinkCapacityBytes(page.capacity),
+            .hyperlink_capacity_bytes = page.capacity.hyperlink_bytes,
             .grapheme_capacity_bytes = page.capacity.grapheme_bytes,
             .string_capacity_bytes = page.capacity.string_bytes,
         };
     }
-
-    /// The single hyperlink capacity hint for a native capacity.
-    ///
-    /// The native page sizes its hyperlink set from `hyperlink_bytes`
-    /// and its hyperlink map from `hyperlink_cells`, but the PAGE header
-    /// carries one value, which `pageCapacity` turns back into both:
-    /// the set gets the bytes and the map gets `hyperlink_cell_multiplier`
-    /// cells per set item, which is how a native page sized its map
-    /// before it had `hyperlink_cells`. So this is the larger of the set
-    /// bytes and the bytes whose derived map holds `hyperlink_cells`,
-    /// and a decoded page has at least the encoded page's capacity in
-    /// both tables, possibly more in one of them.
-    ///
-    /// The hint saturates for maps of more than
-    /// `max_hinted_hyperlink_cells` cells. `pageCapacity` sizes the map
-    /// for every cell of the page in that case, so no link is lost.
-    fn hyperlinkCapacityBytes(capacity: TerminalPageCapacity) u16 {
-        const items_for_cells = std.math.divCeil(
-            usize,
-            capacity.hyperlink_cells,
-            terminal_page.hyperlink_cell_multiplier,
-        ) catch unreachable;
-        return @intCast(@min(
-            @max(capacity.hyperlink_bytes, items_for_cells * hyperlink_item_size),
-            std.math.maxInt(u16),
-        ));
-    }
-
-    const hyperlink_item_size = @sizeOf(terminal_hyperlink.Set.Item);
-
-    /// The most set items the hint can express, and the most map cells
-    /// it can express without saturating.
-    const max_hinted_hyperlink_items = std.math.maxInt(u16) / hyperlink_item_size;
-    pub const max_hinted_hyperlink_cells = max_hinted_hyperlink_items *
-        terminal_page.hyperlink_cell_multiplier;
 
     pub const CapacityError = error{
         InvalidDimensions,
@@ -647,25 +609,11 @@ pub const Header = struct {
             return error.InvalidDimensions;
         }
 
-        // See `hyperlinkCapacityBytes` for how one hint sizes both
-        // hyperlink tables. A saturated hint means the encoded page's
-        // map was larger than the hint can say, so size the map for
-        // every cell of the page: a page can't have more linked cells
-        // than cells, so the payload always fits.
-        const hyperlink_items = @divFloor(
-            @as(usize, self.hyperlink_capacity_bytes),
-            hyperlink_item_size,
-        );
-        const hyperlink_cells: usize = if (hyperlink_items >= max_hinted_hyperlink_items)
-            @as(usize, self.columns) * @as(usize, self.rows)
-        else
-            hyperlink_items * terminal_page.hyperlink_cell_multiplier;
         const cap: TerminalPageCapacity = .{
             .cols = self.columns,
             .rows = self.rows,
             .styles = self.style_capacity,
             .hyperlink_bytes = self.hyperlink_capacity_bytes,
-            .hyperlink_cells = @intCast(@min(hyperlink_cells, std.math.maxInt(u16))),
             .grapheme_bytes = self.grapheme_capacity_bytes,
             .string_bytes = self.string_capacity_bytes,
         };
@@ -802,10 +750,11 @@ test "framed PAGE encode and decode a sparse native page" {
     });
     page.hyperlink_set.release(page.memory, dead_hyperlink);
 
-    page.hyperlink_set.use(page.memory, hyperlink_a);
     try page.setHyperlink(first.row, first.cell, hyperlink_a);
     try page.setHyperlink(second.row, second.cell, hyperlink_b);
     try page.setHyperlink(third.row, third.cell, hyperlink_a);
+    page.hyperlink_set.release(page.memory, hyperlink_a);
+    page.hyperlink_set.release(page.memory, hyperlink_b);
 
     // Cover graphemes, wide-cell pairs, colors, protection, and semantic
     // metadata in one compact two-row page.
@@ -971,61 +920,24 @@ test "framed PAGE encode and decode a sparse native page" {
     );
 }
 
-test "PAGE header hyperlink capacity hint covers both tables" {
-    // The header has one hyperlink capacity value. A page with many
-    // linked cells and few links, or the reverse, decodes to a
-    // capacity that holds both its set and its map, and a page whose
-    // map is too large for the hint gets a map for every cell.
+test "PAGE header hyperlink capacity hint round-trips" {
     const cases = [_]TerminalPageCapacity{
-        .{ .cols = 80, .rows = 24, .hyperlink_bytes = 2 * Header.hyperlink_item_size, .hyperlink_cells = 1500 },
-        .{ .cols = 80, .rows = 24, .hyperlink_bytes = 300 * Header.hyperlink_item_size, .hyperlink_cells = 8 },
-        .{ .cols = 80, .rows = 24, .hyperlink_bytes = 0, .hyperlink_cells = 0 },
+        .{ .cols = 80, .rows = 24, .hyperlink_bytes = 300 * @sizeOf(terminal_hyperlink.Set.Item) },
+        .{ .cols = 80, .rows = 24, .hyperlink_bytes = 0 },
         .{ .cols = 80, .rows = 24 },
-        .{ .cols = 200, .rows = 200, .hyperlink_cells = std.math.maxInt(u16) },
-        .{ .cols = 200, .rows = 200, .hyperlink_cells = Header.max_hinted_hyperlink_cells + 1 },
     };
     for (cases) |capacity| {
         var page = try TerminalPage.init(capacity);
         defer page.deinit();
-        const decoded = try Header.init(&page).pageCapacity();
-        try std.testing.expect(decoded.hyperlink_bytes >= capacity.hyperlink_bytes);
-        // A page can't link more cells than it has, so a map sized for
-        // every cell is as large as any map the page can need.
-        const cells = @as(usize, capacity.cols) * @as(usize, capacity.rows);
-        try std.testing.expect(decoded.hyperlink_cells >= @min(capacity.hyperlink_cells, cells));
-        try std.testing.expectEqual(capacity.styles, decoded.styles);
-        try std.testing.expectEqual(capacity.string_bytes, decoded.string_bytes);
-    }
-
-    // A zero capacity stays zero, and the default stays the default.
-    {
-        var page = try TerminalPage.init(cases[2]);
-        defer page.deinit();
-        const decoded = try Header.init(&page).pageCapacity();
-        try std.testing.expectEqual(0, decoded.hyperlink_cells);
-        try std.testing.expectEqual(0, decoded.hyperlink_bytes);
-    }
-    {
-        var page = try TerminalPage.init(cases[3]);
-        defer page.deinit();
-        try std.testing.expectEqual(cases[3], try Header.init(&page).pageCapacity());
+        try std.testing.expectEqual(capacity, try Header.init(&page).pageCapacity());
     }
 }
 
-test "framed PAGE keeps every link of a map larger than the hint" {
-    // More linked cells than the hint can express: the encoded page's
-    // map holds them all, and so must the decoded page's.
+test "framed PAGE keeps a link on every cell" {
     const cols = 200;
     const rows = 150;
-    const linked = Header.max_hinted_hyperlink_cells + 1000;
-    comptime std.debug.assert(linked <= cols * rows);
-    var page = try TerminalPage.init(.{
-        .cols = cols,
-        .rows = rows,
-        .hyperlink_cells = linked,
-    });
+    var page = try TerminalPage.init(.{ .cols = cols, .rows = rows });
     defer page.deinit();
-    page.size = .{ .cols = cols, .rows = rows };
 
     const id = try page.insertHyperlink(.{
         .id = .{ .implicit = 1 },
@@ -1033,27 +945,23 @@ test "framed PAGE keeps every link of a map larger than the hint" {
     });
     // In Debug builds every setHyperlink checks the whole page. Pause the
     // checks while linking tens of thousands of cells, and check once after.
-    var count: usize = 0;
     {
         page.pauseIntegrityChecks(true);
         defer page.pauseIntegrityChecks(false);
-        outer: for (0..rows) |y| {
+        for (0..rows) |y| {
             for (0..cols) |x| {
-                if (count == linked) break :outer;
                 const rac = page.getRowAndCell(x, y);
                 rac.cell.* = .{
                     .content_tag = .codepoint,
                     .content = .{ .codepoint = .{ .data = 'L' } },
                 };
                 rac.row.markWritten(x + 1);
-                if (count > 0) page.hyperlink_set.use(page.memory, id);
                 try page.setHyperlink(rac.row, rac.cell, id);
-                count += 1;
             }
         }
     }
+    page.hyperlink_set.release(page.memory, id);
     try page.verifyIntegrity(std.testing.allocator);
-    try std.testing.expectEqual(linked, page.hyperlinkCount());
 
     var encoded: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer encoded.deinit();
@@ -1063,8 +971,17 @@ test "framed PAGE keeps every link of a map larger than the hint" {
     var decoded = try decodePayload(&reader, std.testing.allocator);
     defer decoded.deinit();
     try decoded.verifyIntegrity(std.testing.allocator);
-    try std.testing.expectEqual(linked, decoded.hyperlinkCount());
-    try std.testing.expect(decoded.capacity.hyperlink_cells >= linked);
+
+    // Every cell is linked, and the cells share one attachment.
+    try std.testing.expectEqual(1, decoded.attachments.count());
+    for (0..rows) |y| {
+        for (0..cols) |x| {
+            const cell = decoded.getRowAndCell(x, y).cell;
+            try std.testing.expect(decoded.lookupHyperlink(cell) != null);
+        }
+    }
+    const link = decoded.lookupHyperlink(decoded.getRowAndCell(0, 0).cell).?;
+    try std.testing.expectEqual(1, decoded.hyperlink_set.refCount(decoded.memory, link));
 }
 
 test "framed PAGE golden empty record" {
@@ -1073,7 +990,6 @@ test "framed PAGE golden empty record" {
         .rows = 1,
         .styles = 0,
         .hyperlink_bytes = 0,
-        .hyperlink_cells = 0,
         .grapheme_bytes = 0,
         .string_bytes = 0,
     };
@@ -1523,16 +1439,6 @@ test "decode rejects capacity exceeding maximum page size" {
             .hyperlink_capacity_bytes = 0,
             .grapheme_capacity_bytes = 0,
             .string_capacity_bytes = std.math.maxInt(u32),
-        },
-        .{
-            .columns = 23169,
-            .rows = 23170,
-            .style_count = 0,
-            .hyperlink_count = 0,
-            .style_capacity = 0,
-            .hyperlink_capacity_bytes = std.math.maxInt(u16),
-            .grapheme_capacity_bytes = 0,
-            .string_capacity_bytes = 0,
         },
         .{
             .columns = std.math.maxInt(u16),

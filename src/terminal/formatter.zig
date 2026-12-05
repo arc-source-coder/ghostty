@@ -1253,7 +1253,7 @@ pub const PageFormatter = struct {
         var current_hyperlink_id: ?hyperlink.Id = null;
 
         // Most pages hold no hyperlinks, so check once instead of per cell.
-        const page_hyperlinks = self.page.hyperlinkCount() > 0;
+        const page_hyperlinks = self.page.hyperlink_set.count() > 0;
 
         for (start_y..end_y + 1) |y_usize| {
             const y: size.CellCountInt = @intCast(y_usize);
